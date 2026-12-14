@@ -17,9 +17,12 @@ public class ConfigReceiver extends BroadcastReceiver {
             }
 
             LogUtil.log("【CS-Host】收到配置请求，正在发送当前配置 config request received");
-            // Instantiate ConfigManager and set context to reload config
-            ConfigManager cm = new ConfigManager();
+            // Instantiate ConfigManager and reload directly from file in host process
+            ConfigManager cm = new ConfigManager(false);
+            cm.setSkipProviderReload(true);
             cm.setContext(context);
+            cm.forceReload();
+            cm.syncInactiveSessionToDiskIfStale();
 
             try {
                 context.getPackageManager().getPackageInfo(requesterPackage, 0);
@@ -36,7 +39,7 @@ public class ConfigReceiver extends BroadcastReceiver {
                 return;
             }
 
-            // Remember this hooked client so future rotate/switch actions send explicit broadcasts to it
+            // Remember this hooked client so future rotate/switch/session actions send explicit broadcasts to it
             ConfigManager.registerActiveClientPackage(context, requesterPackage);
 
             // Send broadcast response

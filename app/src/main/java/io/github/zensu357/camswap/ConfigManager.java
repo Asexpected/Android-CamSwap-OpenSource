@@ -35,6 +35,8 @@ public class ConfigManager {
     // Config Keys
     public static final String KEY_DISABLE_MODULE = "disable_module";
     public static final String KEY_USE_ORIGINAL_CAMERA = "use_original_camera";
+    public static final String KEY_HOST_SESSION_ACTIVE = "host_session_active";
+    public static final String KEY_HOST_BOOT_COUNT = "host_boot_count";
     public static final String KEY_PLAY_VIDEO_SOUND = "play_video_sound";
     public static final String KEY_FORCE_PRIVATE_DIR = "force_private_dir";
     public static final String KEY_DISABLE_TOAST = "disable_toast";
@@ -85,16 +87,110 @@ public class ConfigManager {
     private static final Set<String> activeClientPackages = Collections
             .newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
+    // Live in-memory host session state (only true inside CamSwap host process after user opens it)
+    private static volatile boolean hostSessionActive = false;
+    private static volatile boolean mainActivityVisible = false;
+
+    public static boolean isHostProcess(Context context) {
+        return context != null && HOST_PACKAGE_NAME.equals(context.getPackageName());
+    }
+
+    public static boolean isHostSessionActive() {
+        return hostSessionActive;
+    }
+
+    public static boolean isMainActivityVisible() {
+        return mainActivityVisible;
+    }
+
+    public static void setMainActivityVisible(boolean visible) {
+        mainActivityVisible = visible;
+    }
+
+    public static int getCurrentBootCount(Context context) {
+        if (context == null || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) {
+            return -1;
+        }
+        try {
+            return android.provider.Settings.Global.getInt(
+                    context.getContentResolver(),
+                    android.provider.Settings.Global.BOOT_COUNT,
+                    -1);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
     /**
-     * Record a hooked client package in the host app so subsequent config updates
-     * (rotate, real/virtual switch, media switch) are sent via explicit foreground broadcasts.
+     * Called when the user explicitly opens CamSwap (MainActivity).
+     * Freshly opening CamSwap activates the session and defaults to virtual camera.
      */
+    public static void activateHostSession(Context context) {
+        if (!isHostProcess(context)) {
+            return;
+        }
+        boolean wasActive = hostSessionActive;
+        hostSessionActive = true;
+        try {
+            ConfigManager cm = new ConfigManager(false);
+            cm.setSkipProviderReload(true);
+            cm.setContext(context.getApplicationContext());
+            cm.forceReload();
+            final boolean resetToVirtual = !wasActive;
+            final int bootCount = getCurrentBootCount(context);
+            cm.updateConfigAndSave(config -> {
+                config.put(KEY_HOST_SESSION_ACTIVE, true);
+                if (bootCount > 0) {
+                    config.put(KEY_HOST_BOOT_COUNT, bootCount);
+                }
+                if (resetToVirtual) {
+                    config.put(KEY_USE_ORIGINAL_CAMERA, false);
+                }
+            });
+        } catch (Throwable t) {
+            io.github.zensu357.camswap.utils.LogUtil.log("【CS-Host】激活宿主会话失败: " + t);
+        }
+    }
+
+    /**
+     * Called when the user closes / swipes away CamSwap so all hooked apps
+     * immediately return to 100% pure native camera.
+     */
+    public static void deactivateHostSession(Context context) {
+        if (!isHostProcess(context)) {
+            return;
+        }
+        hostSessionActive = false;
+        try {
+            ConfigManager cm = new ConfigManager(false);
+            cm.setSkipProviderReload(true);
+            cm.setContext(context.getApplicationContext());
+            cm.forceReload();
+            cm.updateConfigAndSave(config -> config.put(KEY_HOST_SESSION_ACTIVE, false));
+        } catch (Throwable t) {
+            io.github.zensu357.camswap.utils.LogUtil.log("【CS-Host】关闭宿主会话失败: " + t);
+        }
+    }
+
+    /**
+     * Clears stale host_session_active=true left on disk when the host process
+     * was lazily spawned in background by VideoProvider or ConfigReceiver.
+     */
+    public void syncInactiveSessionToDiskIfStale() {
+        if (!isHostProcess(context) || hostSessionActive) {
+            return;
+        }
+        if (getBoolean(KEY_HOST_SESSION_ACTIVE, false)) {
+            updateConfigAndSave(config -> config.put(KEY_HOST_SESSION_ACTIVE, false));
+        }
+    }
+
     public static void registerActiveClientPackage(Context context, String packageName) {
         if (packageName == null || packageName.isEmpty() || HOST_PACKAGE_NAME.equals(packageName)) {
             return;
         }
         activeClientPackages.add(packageName);
-        if (context != null && HOST_PACKAGE_NAME.equals(context.getPackageName())) {
+        if (isHostProcess(context)) {
             try {
                 android.content.SharedPreferences prefs = context.getSharedPreferences(
                         PREFS_ACTIVE_CLIENTS, Context.MODE_PRIVATE);
@@ -110,7 +206,7 @@ public class ConfigManager {
 
     public static Set<String> getActiveClientPackages(Context context) {
         Set<String> result = new HashSet<>(activeClientPackages);
-        if (context != null && HOST_PACKAGE_NAME.equals(context.getPackageName())) {
+        if (isHostProcess(context)) {
             try {
                 android.content.SharedPreferences prefs = context.getSharedPreferences(
                         PREFS_ACTIVE_CLIENTS, Context.MODE_PRIVATE);
@@ -320,7 +416,6 @@ public class ConfigManager {
             sendConfigBroadcastInternal(context, targetPackage);
         }
 
-        // Also send one fallback implicit broadcast when targeting all scope apps
         if (isGlobalBroadcast) {
             sendConfigBroadcastInternal(context, null);
         }
@@ -333,7 +428,18 @@ public class ConfigManager {
             if (targetPackage != null && !targetPackage.isEmpty()) {
                 intent.setPackage(targetPackage);
             }
-            intent.putExtra(IpcContract.EXTRA_CONFIG_JSON, getConfigSnapshot().toString());
+            JSONObject payload = copyConfig(getConfigSnapshot());
+            if (isHostProcess(context)) {
+                try {
+                    payload.put(KEY_HOST_SESSION_ACTIVE, hostSessionActive);
+                    int bootCount = getCurrentBootCount(context);
+                    if (bootCount > 0) {
+                        payload.put(KEY_HOST_BOOT_COUNT, bootCount);
+                    }
+                } catch (JSONException ignored) {
+                }
+            }
+            intent.putExtra(IpcContract.EXTRA_CONFIG_JSON, payload.toString());
 
             String videoName = getString(KEY_SELECTED_VIDEO, "Cam.mp4");
             File videoFile = null;
@@ -499,6 +605,16 @@ public class ConfigManager {
     }
 
     private void save(JSONObject snapshot) {
+        if (isHostProcess(context)) {
+            try {
+                snapshot.put(KEY_HOST_SESSION_ACTIVE, hostSessionActive);
+                int bootCount = getCurrentBootCount(context);
+                if (bootCount > 0) {
+                    snapshot.put(KEY_HOST_BOOT_COUNT, bootCount);
+                }
+            } catch (JSONException ignored) {
+            }
+        }
         File dir = new File(DEFAULT_CONFIG_DIR);
         if (!dir.exists()) {
             dir.mkdirs();

@@ -1,6 +1,5 @@
 package io.github.zensu357.camswap;
 
-import android.graphics.SurfaceTexture;
 import android.media.MediaPlayer;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -52,7 +51,6 @@ public final class MediaPlayerManager {
     // Per-slot surface tracking: skip re-init when surface unchanged
     private Surface lastC2ReaderSurface, lastC2ReaderSurface1;
     private Surface lastC2PreviewSurface, lastC2PreviewSurface1;
-    private volatile String lastLoadedMediaKey = "";
 
     // ---- Stream mode: single shared ExoPlayerBackend ----
     private SurfacePlayerBackend streamBackend;
@@ -60,18 +58,6 @@ public final class MediaPlayerManager {
     /** Set current package name (future per-app video). */
     public void setPackageName(String packageName) {
         this.currentPackageName = packageName;
-    }
-
-    private String buildMediaKey() {
-        ConfigManager cfg = VideoManager.getConfig();
-        if (cfg == null) {
-            return "";
-        }
-        return cfg.getString(ConfigManager.KEY_MEDIA_SOURCE_TYPE, ConfigManager.MEDIA_SOURCE_LOCAL)
-                + "|" + cfg.getString(ConfigManager.KEY_SELECTED_VIDEO, "")
-                + "|" + cfg.getString(ConfigManager.KEY_SELECTED_IMAGE, "")
-                + "|" + cfg.getString(ConfigManager.KEY_REPLACE_MODE, ConfigManager.REPLACE_MODE_VIDEO)
-                + "|" + cfg.getString(ConfigManager.KEY_STREAM_URL, "");
     }
 
     void updateCameraSourceVolume() {
@@ -83,47 +69,6 @@ public final class MediaPlayerManager {
             }
         }
         if (streamBackend != null) streamBackend.setVolume(volume);
-    }
-
-    /**
-     * 实时切换 Camera2 预览的真实相机 / 虚拟视频源，无需退出重进。
-     */
-    void applyCameraSourceToCamera2() {
-        boolean useOriginal = SwitchablePreview.useOriginalCamera();
-        GLVideoRenderer[] previewRenderers = { c2_renderer, c2_renderer_1 };
-        for (GLVideoRenderer r : previewRenderers) {
-            if (r != null && r.isInitialized()) {
-                r.setUseOriginalCamera(useOriginal);
-            }
-        }
-
-        if (!useOriginal && !buildMediaKey().equals(lastLoadedMediaKey)) {
-            restartAll();
-        } else {
-            MediaPlayer[] previewPlayers = { c2_player, c2_player_1 };
-            for (int i = 0; i < previewPlayers.length; i++) {
-                MediaPlayer p = previewPlayers[i];
-                GLVideoRenderer r = previewRenderers[i];
-                if (p == null) {
-                    continue;
-                }
-                try {
-                    if (useOriginal) {
-                        if (r != null && r.hasCameraInput() && p.isPlaying()) {
-                            p.pause();
-                        }
-                    } else {
-                        if (!p.isPlaying()) {
-                            p.start();
-                        }
-                    }
-                } catch (IllegalStateException ignored) {
-                }
-            }
-        }
-
-        updateCameraSourceVolume();
-        LogUtil.log("【CS】Camera2 渲染源已实时切换: useOriginalCamera=" + useOriginal);
     }
 
     /**
@@ -154,33 +99,25 @@ public final class MediaPlayerManager {
      */
     void initCamera2Players(Surface readerSurface, Surface readerSurface1,
             Surface previewSurface, Surface previewSurface1) {
-        initCamera2Players(readerSurface, readerSurface1, previewSurface, previewSurface1, null, null);
-    }
-
-    void initCamera2Players(Surface readerSurface, Surface readerSurface1,
-            Surface previewSurface, Surface previewSurface1,
-            SurfaceTexture previewCameraTexture, SurfaceTexture previewCameraTexture1) {
 
         MediaSourceDescriptor source = getMediaSource();
-        lastLoadedMediaKey = buildMediaKey();
 
         if (source.isStream()) {
             initCamera2PlayersStream(readerSurface, readerSurface1,
-                    previewSurface, previewSurface1, previewCameraTexture, previewCameraTexture1, source);
+                    previewSurface, previewSurface1, source);
         } else {
             initCamera2PlayersLocal(readerSurface, readerSurface1,
-                    previewSurface, previewSurface1, previewCameraTexture, previewCameraTexture1);
+                    previewSurface, previewSurface1);
         }
     }
 
     private void initCamera2PlayersLocal(Surface readerSurface, Surface readerSurface1,
-            Surface previewSurface, Surface previewSurface1,
-            SurfaceTexture previewCameraTexture, SurfaceTexture previewCameraTexture1) {
+            Surface previewSurface, Surface previewSurface1) {
         if (readerSurface != null && readerSurface != lastC2ReaderSurface) {
             c2_reader_player = recreatePlayer(c2_reader_player);
             GLVideoRenderer[] r = { c2_reader_renderer };
             SurfaceRelay[] rr = { c2_reader_relay };
-            setupMediaPlayer(c2_reader_player, r, rr, readerSurface, "c2_reader", false, null);
+            setupMediaPlayer(c2_reader_player, r, rr, readerSurface, "c2_reader", false);
             c2_reader_renderer = r[0];
             c2_reader_relay = rr[0];
             lastC2ReaderSurface = readerSurface;
@@ -189,7 +126,7 @@ public final class MediaPlayerManager {
             c2_reader_player_1 = recreatePlayer(c2_reader_player_1);
             GLVideoRenderer[] r = { c2_reader_renderer_1 };
             SurfaceRelay[] rr = { c2_reader_relay_1 };
-            setupMediaPlayer(c2_reader_player_1, r, rr, readerSurface1, "c2_reader_1", false, null);
+            setupMediaPlayer(c2_reader_player_1, r, rr, readerSurface1, "c2_reader_1", false);
             c2_reader_renderer_1 = r[0];
             c2_reader_relay_1 = rr[0];
             lastC2ReaderSurface1 = readerSurface1;
@@ -201,7 +138,7 @@ public final class MediaPlayerManager {
             c2_player = recreatePlayer(c2_player);
             GLVideoRenderer[] r = { c2_renderer };
             SurfaceRelay[] rr = { c2_relay };
-            setupMediaPlayer(c2_player, r, rr, previewSurface, "c2_preview", playSound, previewCameraTexture);
+            setupMediaPlayer(c2_player, r, rr, previewSurface, "c2_preview", playSound);
             c2_renderer = r[0];
             c2_relay = rr[0];
             lastC2PreviewSurface = previewSurface;
@@ -210,7 +147,7 @@ public final class MediaPlayerManager {
             c2_player_1 = recreatePlayer(c2_player_1);
             GLVideoRenderer[] r = { c2_renderer_1 };
             SurfaceRelay[] rr = { c2_relay_1 };
-            setupMediaPlayer(c2_player_1, r, rr, previewSurface1, "c2_preview_1", playSound, previewCameraTexture1);
+            setupMediaPlayer(c2_player_1, r, rr, previewSurface1, "c2_preview_1", playSound);
             c2_renderer_1 = r[0];
             c2_relay_1 = rr[0];
             lastC2PreviewSurface1 = previewSurface1;
@@ -220,13 +157,11 @@ public final class MediaPlayerManager {
 
     private void initCamera2PlayersStream(Surface readerSurface, Surface readerSurface1,
             Surface previewSurface, Surface previewSurface1,
-            SurfaceTexture previewCameraTexture, SurfaceTexture previewCameraTexture1,
             MediaSourceDescriptor source) {
         // Release any old stream backend
         releaseStreamBackend();
 
         int rotation = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
-        boolean useOriginal = SwitchablePreview.useOriginalCamera();
 
         // Choose primary surface: prefer preview, fallback to reader
         Surface primaryTarget = previewSurface != null ? previewSurface : readerSurface;
@@ -251,20 +186,14 @@ public final class MediaPlayerManager {
         if (previewSurface != null) {
             GLVideoRenderer.releaseSafely(c2_renderer);
             SurfaceRelay.releaseSafely(c2_relay);
-            c2_renderer = GLVideoRenderer.createSafely(previewSurface, "c2_preview_stream", previewCameraTexture);
-            if (c2_renderer != null) {
-                c2_renderer.setRotation(rotation);
-                c2_renderer.setUseOriginalCamera(useOriginal);
-            }
+            c2_renderer = GLVideoRenderer.createSafely(previewSurface, "c2_preview_stream");
+            if (c2_renderer != null) c2_renderer.setRotation(rotation);
         }
         if (previewSurface1 != null) {
             GLVideoRenderer.releaseSafely(c2_renderer_1);
             SurfaceRelay.releaseSafely(c2_relay_1);
-            c2_renderer_1 = GLVideoRenderer.createSafely(previewSurface1, "c2_preview_1_stream", previewCameraTexture1);
-            if (c2_renderer_1 != null) {
-                c2_renderer_1.setRotation(rotation);
-                c2_renderer_1.setUseOriginalCamera(useOriginal);
-            }
+            c2_renderer_1 = GLVideoRenderer.createSafely(previewSurface1, "c2_preview_1_stream");
+            if (c2_renderer_1 != null) c2_renderer_1.setRotation(rotation);
         }
 
         // Create stream backend — output to primary GL renderer's input surface
@@ -429,7 +358,6 @@ public final class MediaPlayerManager {
     /** Restart all active players with current video/stream. */
     void restartAll() {
         synchronized (mediaLock) {
-            lastLoadedMediaKey = buildMediaKey();
             if (isStreamMode()) {
                 // Stream mode: restart the single stream backend
                 if (streamBackend != null) {
@@ -572,8 +500,7 @@ public final class MediaPlayerManager {
     // =====================================================================
 
     private void setupMediaPlayer(MediaPlayer player, GLVideoRenderer[] rendererRef,
-            SurfaceRelay[] relayRef, Surface targetSurface, String tag, boolean playSound,
-            SurfaceTexture cameraSurfaceTexture) {
+            SurfaceRelay[] relayRef, Surface targetSurface, String tag, boolean playSound) {
         if (targetSurface == null) {
             LogUtil.w("【CS】【播放器】[" + tag + "] 目标 Surface 为 null，跳过初始化");
             return;
@@ -590,21 +517,20 @@ public final class MediaPlayerManager {
         rendererRef[0] = null;
         relayRef[0] = null;
 
-        boolean useOriginal = SwitchablePreview.useOriginalCamera();
-        if (!playSound || useOriginal)
+        if (!playSound)
             player.setVolume(0, 0);
         player.setLooping(true);
         try {
+            // 预览渲染器旋转固定为 0°：应用（如 WhatsApp、LINE）会对预览自行应用相机传感器旋转，
+            // CamSwap 不应再叠加旋转，否则本机画面会被双重旋转。
+            // video_rotation_offset 仅在 YUV 截帧时通过 captureFrameForYuv 应用，确保对方画面正确。
             int rotation = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
-            rendererRef[0] = GLVideoRenderer.createSafely(targetSurface, tag, cameraSurfaceTexture);
+            rendererRef[0] = GLVideoRenderer.createSafely(targetSurface, tag);
             if (rendererRef[0] != null) {
                 player.setSurface(rendererRef[0].getInputSurface());
                 rendererRef[0].setRotation(rotation);
-                rendererRef[0].setUseOriginalCamera(useOriginal);
-                LogUtil.log("【CS】【GL】[" + tag + "] 成功挂载 GL 渲染器 (旋转:" + rotation
-                        + "°, 真实相机=" + useOriginal
-                        + ", 相机直通=" + rendererRef[0].hasCameraInput()
-                        + ", InputSurface: " + rendererRef[0].getInputSurface() + ")");
+                LogUtil.log("【CS】【GL】[" + tag + "] 成功挂载 GL 渲染器 (旋转:" + rotation + "°, InputSurface: "
+                        + rendererRef[0].getInputSurface() + ")");
             } else {
                 LogUtil.w("【CS】【Relay】[" + tag + "] GL 渲染器创建失败，尝试回退到 SurfaceTexture 中继");
                 relayRef[0] = SurfaceRelay.createSafely(targetSurface, tag);
@@ -660,12 +586,6 @@ public final class MediaPlayerManager {
             int duration = player.getDuration();
 
             player.start();
-            if (useOriginal && rendererRef[0] != null && rendererRef[0].hasCameraInput()) {
-                try {
-                    player.pause();
-                } catch (IllegalStateException ignored) {
-                }
-            }
             markCamera2PlaybackStarted(player, tag);
             LogUtil.log("【CS】【播放器】[" + tag + "] 播放器启动成功！(视频规格: " + videoW + "x" + videoH
                     + ", 时长: " + duration + "ms, prepare耗时: " + prepareDuration + "ms, isPlaying=" + player.isPlaying() + ")");

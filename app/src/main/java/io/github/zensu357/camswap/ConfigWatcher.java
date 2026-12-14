@@ -103,9 +103,9 @@ public final class ConfigWatcher {
         // BroadcastReceiver for control signals & configuration updates
         registerBroadcastReceiver(context);
 
-        // Always register this hooked app with host ConfigReceiver so future
-        // rotate / camera-source broadcasts are delivered explicitly to this package.
-        mainHandler.postDelayed(() -> VideoManager.getConfig().requestConfig(context), 300);
+        // Always register this hooked app with host ConfigReceiver immediately so future
+        // rotate / camera-source / session broadcasts are delivered explicitly to this package.
+        mainHandler.post(() -> VideoManager.getConfig().requestConfig(context));
     }
 
     private void snapshotCurrentState() {
@@ -192,9 +192,10 @@ public final class ConfigWatcher {
             lastStreamUrl = newStreamUrl;
         }
 
-        // Only copy video over Binder on first sync or when media source actually changed;
-        // avoids blocking the main thread with an MP4 file copy on every rotate/toggle tap.
-        if (broadcastIntent != null
+        // Only copy video over Binder when virtual camera is actually active and needed;
+        // keeps pure native camera mode completely untouched with zero background I/O.
+        if (!SwitchablePreview.useOriginalCamera()
+                && broadcastIntent != null
                 && broadcastIntent.hasExtra(IpcContract.EXTRA_VIDEO_BUNDLE)
                 && (mediaChanged || !hasExtractedInitialVideo)) {
             hasExtractedInitialVideo = true;

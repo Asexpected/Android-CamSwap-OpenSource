@@ -53,31 +53,29 @@ public class Camera1Handler implements ICameraHandler {
         hookCameraMethod(classLoader, "setPreviewTexture", new Class<?>[] { SurfaceTexture.class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
             try {
+                if (HookMain.is_hooked) {
+                    HookMain.is_hooked = false;
+                    return chain.proceed(args);
+                }
+                if (args[0] == null || args[0].equals(HookMain.c1_fake_texture)) {
+                    return chain.proceed(args);
+                }
+                VideoManager.getConfig().forceReload();
+                if (SwitchablePreview.useOriginalCamera()) {
+                    HookMain.ori_holder = null;
+                    HookMain.mSurfacetexture = (SurfaceTexture) args[0];
+                    HookMain.origin_preview_camera = (Camera) chain.getThisObject();
+                    originalPreview = true;
+                    return chain.proceed(args);
+                }
                 if (HookMain.origin_preview_camera == null
                         || !HookMain.origin_preview_camera.equals(chain.getThisObject())) {
                     VideoManager.updateVideoPath(true);
                 }
                 File file = HookGuards.getCurrentVideoFile();
                 if (!HookGuards.shouldBypass(packageName, file)) {
-                    if (HookMain.is_hooked) {
-                        HookMain.is_hooked = false;
-                        return chain.proceed(args);
-                    }
-                    if (args[0] == null) {
-                        return chain.proceed(args);
-                    }
-                    if (args[0].equals(HookMain.c1_fake_texture)) {
-                        return chain.proceed(args);
-                    }
-
                     HookMain.ori_holder = null;
                     HookMain.mSurfacetexture = (SurfaceTexture) args[0];
-                    if (SwitchablePreview.useOriginalCamera()) {
-                        HookMain.origin_preview_camera = (Camera) chain.getThisObject();
-                        if (HookMain.fake_SurfaceTexture == null) HookMain.fake_SurfaceTexture = new SurfaceTexture(10);
-                        originalPreview = true;
-                        return chain.proceed(args);
-                    }
                     originalPreview = false;
 
                     if (HookMain.origin_preview_camera != null
@@ -110,42 +108,51 @@ public class Camera1Handler implements ICameraHandler {
         hookCameraMethod(classLoader, "startPreview", new Class<?>[0], chain -> {
             Object[] args = toArgs(chain.getArgs());
             try {
+                VideoManager.getConfig().forceReload();
+                HookMain.start_preview_camera = (Camera) chain.getThisObject();
+                boolean original = SwitchablePreview.useOriginalCamera();
+                if (original && originalPreview) {
+                    // 100% pure native Camera1 preview: do not alter SurfaceTexture size or allocate anything
+                    Object result = chain.proceed(args);
+                    previewRunning = true;
+                    return result;
+                }
                 File file = HookGuards.getCurrentVideoFile();
                 if (!HookGuards.shouldBypass(packageName, file)) {
                     HookMain.is_someone_playing = false;
                     LogUtil.log("【CS】开始预览");
-                    HookMain.start_preview_camera = (Camera) chain.getThisObject();
-                    boolean original = SwitchablePreview.useOriginalCamera();
                     if (original != originalPreview) {
                         if (previewRunning) invokeCameraOrigin(HookMain.start_preview_camera, "stopPreview", new Class<?>[0]);
                         HookMain.playerManager.releaseCamera1Resources();
                         if (bindPreviewOutput(HookMain.start_preview_camera, original)) originalPreview = original;
                     }
 
-                    try {
-                        android.hardware.Camera.Parameters params = HookMain.start_preview_camera.getParameters();
-                        android.hardware.Camera.Size size = params.getPreviewSize();
-                        if (size != null) {
-                            if (HookMain.mSurfacetexture != null) {
-                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.ICE_CREAM_SANDWICH_MR1) {
-                                    HookMain.mSurfacetexture.setDefaultBufferSize(size.width, size.height);
+                    if (!original) {
+                        try {
+                            android.hardware.Camera.Parameters params = HookMain.start_preview_camera.getParameters();
+                            android.hardware.Camera.Size size = params.getPreviewSize();
+                            if (size != null) {
+                                if (HookMain.mSurfacetexture != null) {
+                                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.ICE_CREAM_SANDWICH_MR1) {
+                                        HookMain.mSurfacetexture.setDefaultBufferSize(size.width, size.height);
+                                    }
+                                    LogUtil.log("【CS】修正目标 SurfaceTexture 尺寸为: " + size.width + "x" + size.height);
                                 }
-                                LogUtil.log("【CS】修正目标 SurfaceTexture 尺寸为: " + size.width + "x" + size.height);
+                                if (HookMain.ori_holder != null) {
+                                    LogUtil.log("【CS】SurfaceHolder 保持原始尺寸，预览尺寸: " + size.width + "x" + size.height);
+                                }
                             }
-                            if (HookMain.ori_holder != null) {
-                                LogUtil.log("【CS】SurfaceHolder 保持原始尺寸，预览尺寸: " + size.width + "x" + size.height);
-                            }
+                        } catch (Exception e) {
+                            LogUtil.log("【CS】修正 Surface 尺寸异常: " + e.getMessage());
                         }
-                    } catch (Exception e) {
-                        LogUtil.log("【CS】修正 Surface 尺寸异常: " + e.getMessage());
-                    }
 
-                    if (!SwitchablePreview.useOriginalCamera() && HookMain.ori_holder != null) {
-                        prepareHolderPreviewPlayer();
-                    }
+                        if (HookMain.ori_holder != null) {
+                            prepareHolderPreviewPlayer();
+                        }
 
-                    if (!SwitchablePreview.useOriginalCamera() && HookMain.mSurfacetexture != null) {
-                        prepareTexturePreviewPlayer();
+                        if (HookMain.mSurfacetexture != null) {
+                            prepareTexturePreviewPlayer();
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -153,7 +160,9 @@ public class Camera1Handler implements ICameraHandler {
             }
             Object result = chain.proceed(args);
             previewRunning = true;
-            applyCameraSource();
+            if (!originalPreview || !SwitchablePreview.useOriginalCamera()) {
+                applyCameraSource();
+            }
             return result;
         });
     }
@@ -182,8 +191,20 @@ public class Camera1Handler implements ICameraHandler {
         if (original && HookMain.ori_holder != null) {
             invokeCameraOrigin(camera, "setPreviewDisplay", new Class<?>[] { SurfaceHolder.class }, HookMain.ori_holder);
         } else {
-            SurfaceTexture texture = original ? HookMain.mSurfacetexture
-                    : (HookMain.ori_holder != null ? HookMain.c1_fake_texture : HookMain.fake_SurfaceTexture);
+            SurfaceTexture texture;
+            if (original) {
+                texture = HookMain.mSurfacetexture;
+            } else if (HookMain.ori_holder != null) {
+                if (HookMain.c1_fake_texture == null) {
+                    HookMain.c1_fake_texture = new SurfaceTexture(11);
+                }
+                texture = HookMain.c1_fake_texture;
+            } else {
+                if (HookMain.fake_SurfaceTexture == null) {
+                    HookMain.fake_SurfaceTexture = new SurfaceTexture(10);
+                }
+                texture = HookMain.fake_SurfaceTexture;
+            }
             if (texture == null) return false;
             invokeCameraOrigin(camera, "setPreviewTexture", new Class<?>[] { SurfaceTexture.class }, texture);
         }
@@ -201,15 +222,21 @@ public class Camera1Handler implements ICameraHandler {
         hookCameraMethod(classLoader, "setPreviewDisplay", new Class<?>[] { SurfaceHolder.class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
             try {
-                LogUtil.log("【CS】添加Surfaceview预览");
-                File file = HookGuards.resolveVideoFile(true);
-                if (HookGuards.shouldBypass(packageName, file)) {
-                    return chain.proceed(args);
-                }
+                VideoManager.getConfig().forceReload();
                 HookMain.mcamera1 = (Camera) chain.getThisObject();
                 HookMain.ori_holder = (SurfaceHolder) args[0];
                 if (HookMain.mSurfacetexture != null) {
                     HookMain.mSurfacetexture = null;
+                }
+                if (SwitchablePreview.useOriginalCamera()) {
+                    originalPreview = true;
+                    return chain.proceed(args);
+                }
+                LogUtil.log("【CS】添加Surfaceview预览");
+                File file = HookGuards.resolveVideoFile(true);
+                if (HookGuards.shouldBypass(packageName, file)) {
+                    originalPreview = true;
+                    return chain.proceed(args);
                 }
                 if (HookMain.mSurface != null) {
                     HookMain.mSurface.release();
@@ -219,19 +246,15 @@ public class Camera1Handler implements ICameraHandler {
                     HookMain.c1_fake_texture = new SurfaceTexture(11);
                 } else {
                     HookMain.c1_fake_texture.release();
-                    HookMain.c1_fake_texture = null;
                     HookMain.c1_fake_texture = new SurfaceTexture(11);
                 }
-
                 if (HookMain.c1_fake_surface == null) {
                     HookMain.c1_fake_surface = new Surface(HookMain.c1_fake_texture);
                 } else {
                     HookMain.c1_fake_surface.release();
-                    HookMain.c1_fake_surface = null;
                     HookMain.c1_fake_surface = new Surface(HookMain.c1_fake_texture);
                 }
-                originalPreview = SwitchablePreview.useOriginalCamera();
-                if (originalPreview) return chain.proceed(args);
+                originalPreview = false;
                 HookMain.is_hooked = true;
                 HookMain.mcamera1.setPreviewTexture(HookMain.c1_fake_texture);
                 return null;
@@ -570,6 +593,9 @@ public class Camera1Handler implements ICameraHandler {
     private void hookAddCallbackBuffer(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "addCallbackBuffer", new Class<?>[] { byte[].class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
+            if (SwitchablePreview.useOriginalCamera() || originalPreview) {
+                return chain.proceed(args);
+            }
             if (args[0] != null) {
                 args[0] = new byte[((byte[]) args[0]).length];
             }

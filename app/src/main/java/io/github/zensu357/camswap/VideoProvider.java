@@ -67,6 +67,9 @@ public class VideoProvider extends ContentProvider {
         }
         // Manually reload from file now that config is set up
         configManager.reload();
+        // If host process was cold-spawned only for VideoProvider (user did NOT open CamSwap),
+        // clear any stale host_session_active=true left on disk.
+        configManager.syncInactiveSessionToDiskIfStale();
 
         // Sync VideoManager's internal config manager too if needed,
         // but VideoManager.getConfig() creates its own instance.
@@ -95,6 +98,17 @@ public class VideoProvider extends ContentProvider {
             }
             android.database.MatrixCursor cursor = new android.database.MatrixCursor(
                     new String[] { "key", "value", "type" });
+            if (data == null) {
+                data = new org.json.JSONObject();
+            }
+            try {
+                data.put(ConfigManager.KEY_HOST_SESSION_ACTIVE, ConfigManager.isHostSessionActive());
+                int bootCount = ConfigManager.getCurrentBootCount(getContext());
+                if (bootCount > 0) {
+                    data.put(ConfigManager.KEY_HOST_BOOT_COUNT, bootCount);
+                }
+            } catch (org.json.JSONException ignored) {
+            }
             if (data != null) {
                 java.util.Iterator<String> keys = data.keys();
                 while (keys.hasNext()) {
@@ -155,8 +169,9 @@ public class VideoProvider extends ContentProvider {
             return openAudioFile();
         }
 
-        // Try to start service if enabled (Lazy load when video is accessed)
-        if (configManager.getBoolean(ConfigManager.KEY_NOTIFICATION_CONTROL_ENABLED, false)) {
+        // Try to start service if enabled and CamSwap session is actively opened
+        if (ConfigManager.isHostSessionActive()
+                && configManager.getBoolean(ConfigManager.KEY_NOTIFICATION_CONTROL_ENABLED, false)) {
             try {
                 android.content.Context context = getContext();
                 if (context != null) {

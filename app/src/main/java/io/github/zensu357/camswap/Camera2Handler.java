@@ -65,6 +65,11 @@ public class Camera2Handler implements ICameraHandler {
                     if (args[1] != null) {
                         HookMain.c2_state_cb = (CameraDevice.StateCallback) args[1];
                         HookMain.c2_state_callback = args[1].getClass();
+                        VideoManager.getConfig().forceReload();
+                        if (SwitchablePreview.useOriginalCamera()) {
+                            HookMain.camera2Hook.markPureOriginalSession();
+                            return chain.proceed(args);
+                        }
                         File file = HookGuards.resolveVideoFile(true);
                         if (!HookGuards.shouldBypass(packageName, file)) {
                             LogUtil.log("【CS】1位参数初始化相机，类：" + HookMain.c2_state_callback.toString());
@@ -97,6 +102,11 @@ public class Camera2Handler implements ICameraHandler {
                     if (args[2] != null) {
                         HookMain.c2_state_cb = (CameraDevice.StateCallback) args[2];
                         HookMain.c2_state_callback = args[2].getClass();
+                        VideoManager.getConfig().forceReload();
+                        if (SwitchablePreview.useOriginalCamera()) {
+                            HookMain.camera2Hook.markPureOriginalSession();
+                            return chain.proceed(args);
+                        }
                         File file = HookGuards.resolveVideoFile(true);
                         if (!HookGuards.shouldBypass(packageName, file)) {
                             LogUtil.log("【CS】2位参数初始化相机，类：" + HookMain.c2_state_callback.toString());
@@ -127,6 +137,9 @@ public class Camera2Handler implements ICameraHandler {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] == null || chain.getThisObject() == null) {
+                        return chain.proceed(args);
+                    }
+                    if (SwitchablePreview.useOriginalCamera() || HookMain.camera2Hook.isCurrentSessionBypassed()) {
                         return chain.proceed(args);
                     }
                     Surface targetSurface = (Surface) args[0];
@@ -167,17 +180,14 @@ public class Camera2Handler implements ICameraHandler {
                                 + " -> 虚拟Surface: " + vSurface);
                         args[0] = vSurface;
                     } else if (isYuv) {
+                        HookMain.camera2Hook.pumpDirectYuvFrame(targetSurface);
                         Surface vSurface = HookMain.camera2Hook.getVirtualSurfaceFor(targetSurface);
-                        if (vSurface != null && vSurface.isValid()) {
-                            if (!SwitchablePreview.useOriginalCamera()) {
-                                HookMain.camera2Hook.pumpDirectYuvFrame(targetSurface);
-                            }
-                            LogUtil.log("【CS】【addTarget】重定向 YUV Reader 目标 -> 原始Surface: " + targetSurface
-                                    + " -> 虚拟Surface: " + vSurface);
-                            args[0] = vSurface;
-                        } else {
-                            LogUtil.log("【CS】【addTarget】保留真实 YUV Reader 目标: " + targetSurface);
+                        if (vSurface == null || !vSurface.isValid()) {
+                            vSurface = HookMain.camera2Hook.getVirtualSurface();
                         }
+                        LogUtil.log("【CS】【addTarget】重定向 YUV Reader 目标 -> 原始Surface: " + targetSurface
+                                + " -> 虚拟Surface: " + vSurface);
+                        args[0] = vSurface;
                     } else {
                         LogUtil.log("【CS】【addTarget】保留真实辅助流/JPEG目标: " + targetSurface);
                     }
@@ -204,6 +214,7 @@ public class Camera2Handler implements ICameraHandler {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] != null && chain.getThisObject() != null
+                            && !SwitchablePreview.useOriginalCamera()
                             && !HookGuards.shouldBypass(packageName, HookGuards.getCurrentVideoFile())
                             && !HookMain.camera2Hook.isCurrentSessionBypassed()) {
                         LogUtil.log("【CS】【removeTarget】移除目标Surface: " + args[0]);
@@ -230,6 +241,9 @@ public class Camera2Handler implements ICameraHandler {
                     "build");
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 try {
+                    if (SwitchablePreview.useOriginalCamera() || HookMain.camera2Hook.isCurrentSessionBypassed()) {
+                        return chain.proceed(toArgs(chain.getArgs()));
+                    }
                     Object thisObject = chain.getThisObject();
                     boolean isNewBuilder = thisObject != null
                             && !thisObject.equals(HookMain.camera2Hook.captureBuilder);

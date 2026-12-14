@@ -203,6 +203,9 @@ public class HookMain {
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 Object[] args = toArgs(chain.getArgs());
                 try {
+                    if (SwitchablePreview.useOriginalCamera()) {
+                        return chain.proceed(args);
+                    }
                     need_to_show_toast = !getConfig().getBoolean(ConfigManager.KEY_DISABLE_TOAST, false);
                     LogUtil.log("【CS】[record]" + packageName);
                     if (toast_content != null && need_to_show_toast) {
@@ -517,7 +520,7 @@ public class HookMain {
         c2_ori_height = (int) args[1];
         imageReaderFormat = (int) args[2];
         need_to_show_toast = !getConfig().getBoolean(ConfigManager.KEY_DISABLE_TOAST, false);
-        if (toast_content != null && need_to_show_toast) {
+        if (toast_content != null && need_to_show_toast && !SwitchablePreview.useOriginalCamera()) {
             String msg = "渲染器: 宽 " + args[0] + "px  高 " + args[1] + "px";
             long now = SystemClock.elapsedRealtime();
             if (now - lastImageReaderToastMs > 4000L || !msg.equals(lastImageReaderToastMsg)) {

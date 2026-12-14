@@ -25,33 +25,35 @@ public final class ControlActionHelper {
         return fallbackSwitchVideo(context, next);
     }
 
+    private static ConfigManager createHostConfigManager(Context context) {
+        ConfigManager cm = new ConfigManager(false);
+        cm.setSkipProviderReload(true);
+        cm.setContext(context);
+        cm.forceReload();
+        return cm;
+    }
+
     public static int rotateVideo(Context context) {
-        ConfigManager configManager = new ConfigManager();
-        configManager.setContext(context);
-        configManager.forceReload();
+        ConfigManager configManager = createHostConfigManager(context);
         int rotation = (configManager.getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0) + 90) % 360;
         configManager.setInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, rotation);
         return rotation;
     }
 
     public static void setOverlayEnabled(Context context, boolean enabled) {
-        ConfigManager configManager = new ConfigManager();
-        configManager.setContext(context);
+        ConfigManager configManager = createHostConfigManager(context);
         configManager.setBoolean(ConfigManager.KEY_OVERLAY_CONTROL_ENABLED, enabled);
     }
 
     public static boolean toggleOriginalCamera(Context context) {
-        ConfigManager config = new ConfigManager();
-        config.setContext(context);
-        config.forceReload();
+        ConfigManager config = createHostConfigManager(context);
         boolean original = !config.getBoolean(ConfigManager.KEY_USE_ORIGINAL_CAMERA, false);
         config.setBoolean(ConfigManager.KEY_USE_ORIGINAL_CAMERA, original);
         return original;
     }
 
     private static boolean fallbackSwitchVideo(Context context, boolean next) {
-        ConfigManager configManager = new ConfigManager();
-        configManager.setContext(context);
+        ConfigManager configManager = createHostConfigManager(context);
         File[] files = VideoManager.listVideoFiles(new File(ConfigManager.DEFAULT_CONFIG_DIR));
         if (files == null || files.length == 0) {
             return false;

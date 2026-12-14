@@ -59,8 +59,16 @@ class MainActivity : ComponentActivity(), App.ServiceStateListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         
+        // Activate host session when user explicitly opens CamSwap
+        ConfigManager.setMainActivityVisible(true)
+        ConfigManager.activateHostSession(this)
+
         // Migration logic
-        val configManager = ConfigManager()
+        val configManager = ConfigManager(false).apply {
+            setSkipProviderReload(true)
+            setContext(this@MainActivity)
+            forceReload()
+        }
         if (configManager.migrateIfNeeded()) {
             Toast.makeText(this, getString(R.string.config_migrated), Toast.LENGTH_LONG).show()
         }
@@ -95,12 +103,21 @@ class MainActivity : ComponentActivity(), App.ServiceStateListener {
 
     override fun onStart() {
         super.onStart()
+        ConfigManager.setMainActivityVisible(true)
         App.addServiceStateListener(this, true)
     }
 
     override fun onStop() {
+        ConfigManager.setMainActivityVisible(false)
         App.removeServiceStateListener(this)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !OverlayControlService.isRunning()) {
+            ConfigManager.deactivateHostSession(applicationContext)
+        }
+        super.onDestroy()
     }
 
     override fun onServiceStateChanged(service: XposedService?) {
@@ -194,11 +211,17 @@ class MainActivity : ComponentActivity(), App.ServiceStateListener {
 
     override fun onResume() {
         super.onResume()
+        ConfigManager.setMainActivityVisible(true)
+        ConfigManager.activateHostSession(this)
         checkPermissionsStatus()
         mainViewModel.loadConfig()
         mediaViewModel.loadMedia()
 
-        val configManager = ConfigManager()
+        val configManager = ConfigManager(false).apply {
+            setSkipProviderReload(true)
+            setContext(this@MainActivity)
+            forceReload()
+        }
         if (configManager.getBoolean(ConfigManager.KEY_OVERLAY_CONTROL_ENABLED, false)
             && Settings.canDrawOverlays(this)
         ) {

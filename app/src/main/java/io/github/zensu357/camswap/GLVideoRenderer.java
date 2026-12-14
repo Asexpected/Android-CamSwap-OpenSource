@@ -1,6 +1,5 @@
 package io.github.zensu357.camswap;
 
-import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
@@ -14,18 +13,25 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.view.Surface;
 
+import io.github.zensu357.camswap.utils.LogUtil;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-
-import io.github.zensu357.camswap.utils.LogUtil;
+import android.graphics.Bitmap;
 
 /**
- * OpenGL ES 旋转与双源切换渲染器。
- * 在 MediaPlayer 输出、真实相机 SurfaceTexture 输出与目标 Surface 之间插入 GL 渲染层，
- * 支持 GPU 加速的实时画面旋转，以及无需重启相机的真/假相机实时无缝切换。
+ * OpenGL ES 旋转渲染器。
+ * 在 MediaPlayer 输出和目标 Surface 之间插入 GL 旋转层，
+ * 实现 GPU 加速的实时画面旋转。
+ *
+ * 使用流程：
+ * 1. new GLVideoRenderer(targetSurface, tag)
+ * 2. mediaPlayer.setSurface(renderer.getInputSurface())
+ * 3. renderer.setRotation(90) // 实时调整
+ * 4. renderer.release() // 释放资源
  */
 public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private static final String TAG = "GLVideoRenderer";
@@ -38,7 +44,6 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
     // GL
     private int mProgram;
     private int mTextureId;
-    private int mCameraTextureId;
     private int maPositionHandle;
     private int maTextureHandle;
     private int muSTMatrixHandle;
@@ -49,20 +54,15 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
     // Input/Output
     private SurfaceTexture mInputSurfaceTexture;
     private Surface mInputSurface;
-    private SurfaceTexture mCameraSurfaceTexture; // owned by Camera2SessionHook, never released here
     private Surface mTargetSurface; // keep reference for validity checks
 
     // Matrices
     private final float[] mSTMatrix = new float[16];
-    private final float[] mCameraSTMatrix = new float[16];
     private final float[] mRotMatrix = new float[16];
 
     // State
     private volatile int mRotationDegrees = 0;
-    private volatile boolean mUseOriginalCamera = false;
-    private volatile boolean mCameraTextureAttached = false;
-    private volatile boolean mHasVideoFrame = false;
-    private volatile boolean mHasCameraFrame = false;
+    private volatile boolean mHasFrame = false;
     private volatile boolean mReleased = false;
     private boolean mInitialized = false;
     private volatile int mSurfaceWidth = 0;
@@ -84,24 +84,19 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
     private ByteBuffer mCaptureBuffer;
     private int mCaptureBufferSize;
 
-    public GLVideoRenderer(Surface targetSurface, String tag) {
-        this(targetSurface, tag, null);
-    }
+    // Shader sources, vertices, and tex coords shared via GLHelper
 
     /**
-     * 创建 GL 旋转与双源切换渲染器。
+     * 创建 GL 旋转渲染器。
      *
-     * @param targetSurface        渲染目标 Surface（应用预览 Surface）
-     * @param tag                  日志标识
-     * @param cameraSurfaceTexture 可选的真实相机输入 SurfaceTexture（用于 Camera2 实时真/假切换）
+     * @param targetSurface 渲染目标 Surface（预览或 ImageReader 的 Surface）
+     * @param tag           日志标识
      */
-    public GLVideoRenderer(Surface targetSurface, String tag, SurfaceTexture cameraSurfaceTexture) {
+    public GLVideoRenderer(Surface targetSurface, String tag) {
         mTag = tag;
         mTargetSurface = targetSurface;
-        mCameraSurfaceTexture = cameraSurfaceTexture;
         Matrix.setIdentityM(mRotMatrix, 0);
         Matrix.setIdentityM(mSTMatrix, 0);
-        Matrix.setIdentityM(mCameraSTMatrix, 0);
 
         mGLThread = new HandlerThread("GLRenderer-" + tag);
         mGLThread.start();
@@ -114,9 +109,7 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
                 initGL();
                 mInitialized = true;
                 LogUtil.log("【CS】【GL】[" + mTag + "] 渲染管线初始化成功！(EGL Surface 尺寸: "
-                        + mSurfaceWidth + "x" + mSurfaceHeight
-                        + ", InputSurface: " + mInputSurface
-                        + ", 真实相机直通=" + mCameraTextureAttached + ")");
+                        + mSurfaceWidth + "x" + mSurfaceHeight + ", InputSurface: " + mInputSurface + ")");
             } catch (Exception e) {
                 LogUtil.e("【CS】【GL】【致命错误】[" + mTag + "] 初始化失败: " + e.getMessage(), e);
                 mInitialized = false;
@@ -137,12 +130,8 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         return mInitialized && !mReleased;
     }
 
-    public boolean hasCameraInput() {
-        return mCameraTextureAttached && mCameraSurfaceTexture != null;
-    }
-
     /**
-     * 获取虚拟视频输入 Surface，供 MediaPlayer.setSurface() 使用。
+     * 获取输入 Surface，供 MediaPlayer.setSurface() 使用。
      */
     public Surface getInputSurface() {
         return mInputSurface;
@@ -157,7 +146,7 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
     }
 
     /**
-     * 设置旋转角度（0/90/180/270），实时生效并立即重绘。
+     * 设置旋转角度（0/90/180/270），实时生效并立即重绘当前帧。
      */
     public void setRotation(int degrees) {
         mRotationDegrees = ((degrees % 360) + 360) % 360;
@@ -171,21 +160,6 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         return mRotationDegrees;
     }
 
-    /**
-     * 实时切换显示真实相机或虚拟视频，无需退出重进相机。
-     */
-    public void setUseOriginalCamera(boolean useOriginal) {
-        mUseOriginalCamera = useOriginal;
-        Handler h = mGLHandler;
-        if (mInitialized && !mReleased && h != null) {
-            h.post(this::redrawCurrentFrame);
-        }
-    }
-
-    public boolean isUsingOriginalCamera() {
-        return mUseOriginalCamera;
-    }
-
     @Override
     public void onFrameAvailable(SurfaceTexture surfaceTexture) {
         if (mReleased || !mInitialized)
@@ -196,122 +170,82 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         }
     }
 
-    private void drawFrame() {
-        if (mReleased || !mInitialized)
-            return;
-        if (mTargetSurface != null && !mTargetSurface.isValid()) {
-            LogUtil.w("【CS】【GL】[" + mTag + "] 目标 TargetSurface 已失效 (isValid=false)，停止 GPU 渲染");
-            mReleased = true;
-            return;
-        }
-        try {
-            if (!EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext)) {
-                return;
-            }
-            mInputSurfaceTexture.updateTexImage();
-            mInputSurfaceTexture.getTransformMatrix(mSTMatrix);
-            mHasVideoFrame = true;
-
-            if (mUseOriginalCamera && mCameraTextureAttached) {
-                // 真实相机模式下仅消费缓冲，不覆盖屏幕
-                return;
-            }
-
-            drawTextureToBackBuffer(mTextureId, mSTMatrix, mRotationDegrees, true);
-            swapBuffersChecked();
-        } catch (Exception e) {
-            LogUtil.e("【CS】【GL】[" + mTag + "] drawFrame 渲染发生异常: " + e.getMessage(), e);
-        }
-    }
-
-    private void drawCameraFrame() {
-        if (mReleased || !mInitialized || !mCameraTextureAttached || mCameraSurfaceTexture == null)
-            return;
-        if (mTargetSurface != null && !mTargetSurface.isValid()) {
-            LogUtil.w("【CS】【GL】[" + mTag + "] 目标 TargetSurface 已失效 (isValid=false)，停止相机直通渲染");
-            mReleased = true;
-            return;
-        }
-        try {
-            if (!EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext)) {
-                return;
-            }
-            mCameraSurfaceTexture.updateTexImage();
-            mCameraSurfaceTexture.getTransformMatrix(mCameraSTMatrix);
-            mHasCameraFrame = true;
-
-            if (!mUseOriginalCamera) {
-                // 虚拟视频模式下仅消费真实相机缓冲，保持 Camera HAL 流畅不阻塞
-                return;
-            }
-
-            drawTextureToBackBuffer(mCameraTextureId, mCameraSTMatrix, 0, false);
-            swapBuffersChecked();
-        } catch (Exception e) {
-            LogUtil.e("【CS】【GL】[" + mTag + "] drawCameraFrame 渲染发生异常: " + e.getMessage(), e);
-        }
-    }
-
     private void redrawCurrentFrame() {
-        if (mReleased || !mInitialized)
+        if (mReleased || !mInitialized || !mHasFrame)
             return;
         if (mTargetSurface != null && !mTargetSurface.isValid()) {
             mReleased = true;
             return;
         }
         try {
-            if (!EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext)) {
-                return;
-            }
-            if (mUseOriginalCamera && mCameraTextureAttached) {
-                if (!mHasCameraFrame) {
-                    return;
+            renderCurrentTextureToBackBuffer(false);
+            if (!EGL14.eglSwapBuffers(mEGLDisplay, mEGLSurface)) {
+                int err = EGL14.eglGetError();
+                if (err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_BAD_NATIVE_WINDOW) {
+                    mReleased = true;
                 }
-                drawTextureToBackBuffer(mCameraTextureId, mCameraSTMatrix, 0, false);
-                swapBuffersChecked();
-            } else {
-                if (!mHasVideoFrame) {
-                    return;
-                }
-                drawTextureToBackBuffer(mTextureId, mSTMatrix, mRotationDegrees, true);
-                swapBuffersChecked();
             }
         } catch (Exception e) {
             LogUtil.e("【CS】【GL】[" + mTag + "] redrawCurrentFrame 异常: " + e.getMessage(), e);
         }
     }
 
-    private void swapBuffersChecked() {
-        mFrameCount++;
-        if (mFrameCount == 1) {
-            LogUtil.log("【CS】【GL】[" + mTag + "] 接收到第 1 帧纹理并在 GPU 完成绘制上屏！");
-        } else if (mFrameCount % 120 == 0) {
-            LogUtil.log("【CS】【GLRenderer】持续渲染正常: Tag=" + mTag
-                    + " | 尺寸=" + mSurfaceWidth + "x" + mSurfaceHeight
-                    + " | 旋转=" + mRotationDegrees + "°"
-                    + " | 真实相机=" + mUseOriginalCamera
-                    + " | 累计帧=" + mFrameCount);
+    private void drawFrame() {
+        if (mReleased || !mInitialized)
+            return;
+        // Bail out if the target surface has been destroyed to avoid native crash
+        if (mTargetSurface != null && !mTargetSurface.isValid()) {
+            LogUtil.w("【CS】【GL】[" + mTag + "] 目标 TargetSurface 已失效 (isValid=false)，停止 GPU 渲染");
+            mReleased = true;
+            return;
         }
-
-        if (!EGL14.eglSwapBuffers(mEGLDisplay, mEGLSurface)) {
-            int err = EGL14.eglGetError();
-            String errExplanation = LogUtil.explainEglError(err);
-            LogUtil.e("【CS】【GL】[" + mTag + "] eglSwapBuffers 提交帧缓冲失败: "
-                    + errExplanation + " (errCode=" + err + ")", null);
-            if (err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_BAD_NATIVE_WINDOW) {
-                mReleased = true;
+        try {
+            renderToBackBuffer();
+            mFrameCount++;
+            if (mFrameCount == 1) {
+                LogUtil.log("【CS】【GL】[" + mTag + "] 接收到第 1 帧纹理并在 GPU 完成绘制上屏！");
+            } else if (mFrameCount % 100 == 0) {
+                LogUtil.log("【CS】【GL】[" + mTag + "] 持续渲染正常：已稳定输出 " + mFrameCount + " 帧");
             }
+
+            if (!EGL14.eglSwapBuffers(mEGLDisplay, mEGLSurface)) {
+                int err = EGL14.eglGetError();
+                String errExplanation = LogUtil.explainEglError(err);
+                LogUtil.e("【CS】【GL】[" + mTag + "] eglSwapBuffers 提交帧缓冲失败: "
+                        + errExplanation + " (errCode=" + err + ")", null);
+                if (err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_BAD_NATIVE_WINDOW) {
+                    mReleased = true;
+                }
+            }
+        } catch (Exception e) {
+            LogUtil.e("【CS】【GL】[" + mTag + "] drawFrame 渲染发生异常: " + e.getMessage(), e);
         }
     }
 
     /**
-     * 将指定外部纹理渲染到后缓冲（不调用 eglSwapBuffers）。
+     * 渲染一帧到后缓冲（不调用 eglSwapBuffers）。
+     * drawFrame() 和 captureFrameRaw() 共用此方法。
      */
-    private void drawTextureToBackBuffer(int textureId, float[] stMatrix, int rotationDegrees, boolean applyAmbient) {
-        if (rotationDegrees == 0) {
+    private void renderToBackBuffer() {
+        renderCurrentTextureToBackBuffer(true);
+    }
+
+    private void renderCurrentTextureToBackBuffer(boolean updateTexture) {
+        if (!EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext)) {
+            return;
+        }
+
+        if (updateTexture) {
+            mInputSurfaceTexture.updateTexImage();
+            mInputSurfaceTexture.getTransformMatrix(mSTMatrix);
+            mHasFrame = true;
+        }
+
+        // Update rotation matrix
+        if (mRotationDegrees == 0) {
             Matrix.setIdentityM(mRotMatrix, 0);
         } else {
-            Matrix.setRotateM(mRotMatrix, 0, -rotationDegrees, 0, 0, 1.0f);
+            Matrix.setRotateM(mRotMatrix, 0, -mRotationDegrees, 0, 0, 1.0f);
         }
 
         // Query surface dimensions for viewport
@@ -326,6 +260,7 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
             mSurfaceHeight = height[0];
         }
 
+        // Set viewport to the EGL surface's actual dimensions
         if (width[0] > 0 && height[0] > 0) {
             GLES20.glViewport(0, 0, width[0], height[0]);
         }
@@ -336,27 +271,18 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         GLES20.glUseProgram(mProgram);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId);
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, mTextureId);
 
-        GLES20.glUniformMatrix4fv(muSTMatrixHandle, 1, false, stMatrix, 0);
+        GLES20.glUniformMatrix4fv(muSTMatrixHandle, 1, false, mSTMatrix, 0);
         GLES20.glUniformMatrix4fv(muRotMatrixHandle, 1, false, mRotMatrix, 0);
 
-        if (applyAmbient) {
-            float[] ambientColor = io.github.zensu357.camswap.utils.ScreenColorDetector.INSTANCE.getAmbientColor();
-            float ambientIntensity = io.github.zensu357.camswap.utils.ScreenColorDetector.INSTANCE.getAmbientIntensity();
-            if (muAmbientColorHandle >= 0) {
-                GLES20.glUniform3f(muAmbientColorHandle, ambientColor[0], ambientColor[1], ambientColor[2]);
-            }
-            if (muAmbientIntensityHandle >= 0) {
-                GLES20.glUniform1f(muAmbientIntensityHandle, ambientIntensity);
-            }
-        } else {
-            if (muAmbientColorHandle >= 0) {
-                GLES20.glUniform3f(muAmbientColorHandle, 0.0f, 0.0f, 0.0f);
-            }
-            if (muAmbientIntensityHandle >= 0) {
-                GLES20.glUniform1f(muAmbientIntensityHandle, 0.0f);
-            }
+        float[] ambientColor = io.github.zensu357.camswap.utils.ScreenColorDetector.INSTANCE.getAmbientColor();
+        float ambientIntensity = io.github.zensu357.camswap.utils.ScreenColorDetector.INSTANCE.getAmbientIntensity();
+        if (muAmbientColorHandle >= 0) {
+            GLES20.glUniform3f(muAmbientColorHandle, ambientColor[0], ambientColor[1], ambientColor[2]);
+        }
+        if (muAmbientIntensityHandle >= 0) {
+            GLES20.glUniform1f(muAmbientIntensityHandle, ambientIntensity);
         }
 
         mVertexBuffer.position(0);
@@ -368,6 +294,11 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         GLES20.glVertexAttribPointer(maTextureHandle, 2, GLES20.GL_FLOAT, false, 0, mTexCoordBuffer);
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+        mFrameCount++;
+        if (mFrameCount % 60 == 1) {
+            LogUtil.log("【CS】【GLRenderer】视频渲染工作中: Tag=" + mTag + " | 尺寸=" + mSurfaceWidth + "x" + mSurfaceHeight + " | 旋转=" + mRotationDegrees + "° | 反光强度=" + String.format("%.2f", ambientIntensity) + " | 累计已渲染帧=" + mFrameCount);
+        }
     }
 
     /**
@@ -378,7 +309,9 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
     }
 
     /**
-     * 截取当前虚拟视频帧并应用指定旋转角度（不影响预览 Surface）。
+     * 截取当前帧并应用指定旋转角度（不影响预览 Surface）。
+     * 用于 WhatsApp YUV 帧生成：预览渲染器旋转为 0°（本机自拍正确），
+     * 但 YUV 截帧需要应用 video_rotation_offset 才能让对方看到正确方向。
      *
      * @param rotationDegrees 要应用的旋转角度，-1 表示使用渲染器当前旋转
      */
@@ -387,29 +320,18 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
             return null;
         final Bitmap[] result = { null };
         CountDownLatch latch = new CountDownLatch(1);
-        Handler h = mGLHandler;
-        if (h == null) {
-            return null;
-        }
-        h.post(() -> {
+        mGLHandler.post(() -> {
+            int savedRotation = mRotationDegrees;
             try {
-                if (!EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext)) {
-                    latch.countDown();
-                    return;
+                if (rotationDegrees >= 0) {
+                    mRotationDegrees = ((rotationDegrees % 360) + 360) % 360;
                 }
-                try {
-                    mInputSurfaceTexture.updateTexImage();
-                    mInputSurfaceTexture.getTransformMatrix(mSTMatrix);
-                    mHasVideoFrame = true;
-                } catch (Throwable ignored) {
-                }
-
-                int activeRotation = rotationDegrees >= 0
-                        ? ((rotationDegrees % 360) + 360) % 360
-                        : mRotationDegrees;
 
                 // 渲染到后缓冲（不 swap，不影响预览显示）
-                drawTextureToBackBuffer(mTextureId, mSTMatrix, activeRotation, true);
+                renderToBackBuffer();
+
+                // 立即恢复旋转
+                mRotationDegrees = savedRotation;
 
                 int bufSize = width * height * 4;
                 if (mCaptureBuffer == null || mCaptureBufferSize != bufSize) {
@@ -430,7 +352,9 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
                 result[0] = Bitmap.createBitmap(bmp, 0, 0, width, height, matrix, true);
 
                 bmp.recycle();
+                // 不 swap — 不影响预览 Surface 的显示内容
             } catch (Exception e) {
+                mRotationDegrees = savedRotation;
                 LogUtil.log("【CS】【GL】captureFrame 失败: " + e);
             }
             latch.countDown();
@@ -500,6 +424,7 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         mSurfaceHeight = height[0];
         LogUtil.log("【CS】【GL】EGL Surface dimensions initialized: " + width[0] + "x" + height[0]);
 
+        // 如果 EGL Surface 尺寸太小（例如 SurfaceHolder buffer 尚未分配），视为初始化失败
         if (width[0] <= 1 && height[0] <= 1) {
             throw new RuntimeException(
                     "EGL Surface too small (" + width[0] + "x" + height[0] + "), skipping GL renderer");
@@ -529,51 +454,20 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         muAmbientColorHandle = GLES20.glGetUniformLocation(mProgram, "uAmbientColor");
         muAmbientIntensityHandle = GLES20.glGetUniformLocation(mProgram, "uAmbientIntensity");
 
-        // Create two external OES textures: [0]=virtual video, [1]=real camera passthrough
-        int[] textures = new int[2];
-        GLES20.glGenTextures(2, textures, 0);
+        // Create external OES texture
+        int[] textures = new int[1];
+        GLES20.glGenTextures(1, textures, 0);
         mTextureId = textures[0];
-        mCameraTextureId = textures[1];
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, mTextureId);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
 
-        for (int texId : textures) {
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId);
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-        }
-
-        // Create input SurfaceTexture bound to the virtual video external texture
+        // Create input SurfaceTexture bound to the external texture
         mInputSurfaceTexture = new SurfaceTexture(mTextureId);
         mInputSurfaceTexture.setOnFrameAvailableListener(this, mGLHandler);
         mInputSurface = new Surface(mInputSurfaceTexture);
-
-        // Attach optional real camera SurfaceTexture for zero-restart live switching
-        if (mCameraSurfaceTexture != null) {
-            try {
-                try {
-                    mCameraSurfaceTexture.attachToGLContext(mCameraTextureId);
-                } catch (RuntimeException firstAttempt) {
-                    try {
-                        mCameraSurfaceTexture.detachFromGLContext();
-                    } catch (Throwable ignored) {
-                    }
-                    mCameraSurfaceTexture.attachToGLContext(mCameraTextureId);
-                }
-                mCameraSurfaceTexture.setOnFrameAvailableListener(st -> {
-                    if (!mReleased && mInitialized) {
-                        Handler h = mGLHandler;
-                        if (h != null) {
-                            h.post(this::drawCameraFrame);
-                        }
-                    }
-                }, mGLHandler);
-                mCameraTextureAttached = true;
-            } catch (Throwable t) {
-                mCameraTextureAttached = false;
-                LogUtil.w("【CS】【GL】[" + mTag + "] 绑定真实相机纹理失败，仅使用虚拟视频输出: " + t.getMessage());
-            }
-        }
 
         mVertexBuffer = GLHelper.createFloatBuffer(GLHelper.VERTICES);
         mTexCoordBuffer = GLHelper.createFloatBuffer(GLHelper.TEX_COORDS);
@@ -587,9 +481,8 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
             return;
         mReleased = true;
         CountDownLatch releaseLatch = new CountDownLatch(1);
-        Handler h = mGLHandler;
-        if (h != null) {
-            h.post(() -> {
+        if (mGLHandler != null) {
+            mGLHandler.post(() -> {
                 try {
                     releaseInternal();
                 } finally {
@@ -619,23 +512,6 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
     }
 
     private void releaseInternal() {
-        if (mCameraSurfaceTexture != null && mCameraTextureAttached) {
-            try {
-                mCameraSurfaceTexture.setOnFrameAvailableListener(null);
-            } catch (Throwable ignored) {
-            }
-            try {
-                if (mEGLDisplay != EGL14.EGL_NO_DISPLAY && mEGLSurface != EGL14.EGL_NO_SURFACE
-                        && mEGLContext != EGL14.EGL_NO_CONTEXT) {
-                    EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext);
-                }
-                mCameraSurfaceTexture.detachFromGLContext();
-            } catch (Throwable ignored) {
-            }
-            mCameraTextureAttached = false;
-        }
-        mCameraSurfaceTexture = null;
-
         if (mInputSurface != null) {
             mInputSurface.release();
             mInputSurface = null;
@@ -651,10 +527,6 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
         if (mTextureId != 0) {
             GLES20.glDeleteTextures(1, new int[] { mTextureId }, 0);
             mTextureId = 0;
-        }
-        if (mCameraTextureId != 0) {
-            GLES20.glDeleteTextures(1, new int[] { mCameraTextureId }, 0);
-            mCameraTextureId = 0;
         }
         if (mEGLSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(mEGLDisplay, mEGLSurface);
@@ -673,21 +545,16 @@ public class GLVideoRenderer implements SurfaceTexture.OnFrameAvailableListener 
 
     // ---- Static helpers for managing multiple renderers ----
 
-    public static GLVideoRenderer createSafely(Surface targetSurface, String tag) {
-        return createSafely(targetSurface, tag, null);
-    }
-
     /**
-     * 安全创建渲染器（可选绑定真实相机 SurfaceTexture），失败时返回 null 而非抛异常。
+     * 安全创建渲染器，失败时返回 null 而非抛异常。
      */
-    public static GLVideoRenderer createSafely(Surface targetSurface, String tag,
-            SurfaceTexture cameraSurfaceTexture) {
+    public static GLVideoRenderer createSafely(Surface targetSurface, String tag) {
         if (targetSurface == null || !targetSurface.isValid()) {
             LogUtil.log("【CS】【GL】" + tag + " 目标 Surface 无效，跳过创建");
             return null;
         }
         try {
-            GLVideoRenderer renderer = new GLVideoRenderer(targetSurface, tag, cameraSurfaceTexture);
+            GLVideoRenderer renderer = new GLVideoRenderer(targetSurface, tag);
             if (renderer.isInitialized()) {
                 return renderer;
             } else {
