@@ -36,6 +36,9 @@ public class ConfigReceiver extends BroadcastReceiver {
                 return;
             }
 
+            // Remember this hooked client so future rotate/switch actions send explicit broadcasts to it
+            ConfigManager.registerActiveClientPackage(context, requesterPackage);
+
             // Send broadcast response
             cm.sendConfigBroadcast(context, requesterPackage);
         }

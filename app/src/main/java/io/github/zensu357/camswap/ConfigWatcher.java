@@ -27,9 +27,19 @@ public final class ConfigWatcher {
     }
 
     private final Callback callback;
+    private final Object stateLock = new Object();
     private android.database.ContentObserver configObserver;
     private FileObserver configFileObserver;
+
     private boolean lastOriginalCamera;
+    private int lastRotation;
+    private String lastVideo = "";
+    private String lastImage = "";
+    private String lastMode = ConfigManager.REPLACE_MODE_VIDEO;
+    private boolean lastFpd = false;
+    private String lastSourceType = ConfigManager.MEDIA_SOURCE_LOCAL;
+    private String lastStreamUrl = "";
+    private volatile boolean hasExtractedInitialVideo = false;
 
     public ConfigWatcher(Callback callback) {
         this.callback = callback;
@@ -37,23 +47,23 @@ public final class ConfigWatcher {
 
     /**
      * Register all observers and receivers.
-     * Must be called from a thread with a Looper (typically main thread).
+     * Safe to call from background warmup thread.
      */
     public void init(final Context context) {
         if (configObserver != null)
             return; // already initialized
 
         LogUtil.log("【CS】初始化配置监听");
-        lastOriginalCamera = SwitchablePreview.useOriginalCamera();
-        configObserver = new android.database.ContentObserver(new Handler(Looper.getMainLooper())) {
+        snapshotCurrentState();
+
+        Handler mainHandler = new Handler(Looper.getMainLooper());
+        configObserver = new android.database.ContentObserver(mainHandler) {
             @Override
             public void onChange(boolean selfChange) {
                 super.onChange(selfChange);
                 LogUtil.log("【CS】Provider 配置变更");
                 VideoManager.getConfig().forceReload();
-                notifyCameraSourceChanged();
-                VideoManager.updateVideoPath(false);
-                callback.onMediaSourceChanged();
+                dispatchConfigChanges(null);
             }
         };
 
@@ -76,11 +86,9 @@ public final class ConfigWatcher {
                     public void onEvent(int event, String path) {
                         if (path != null && path.endsWith(".json")) {
                             LogUtil.log("【CS】文件变更: " + path);
-                            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                            mainHandler.postDelayed(() -> {
                                 VideoManager.getConfig().forceReload();
-                                notifyCameraSourceChanged();
-                                VideoManager.updateVideoPath(false);
-                                callback.onMediaSourceChanged();
+                                dispatchConfigChanges(null);
                             }, 200);
                         }
                     }
@@ -90,14 +98,28 @@ public final class ConfigWatcher {
             } catch (Exception e) {
                 LogUtil.log("【CS】FileObserver 启动失败: " + e);
             }
-
-            // Active Config Request via broadcast
-            new Handler(Looper.getMainLooper()).postDelayed(() -> VideoManager.getConfig().requestConfig(context),
-                    1000);
         }
 
         // BroadcastReceiver for control signals & configuration updates
         registerBroadcastReceiver(context);
+
+        // Always register this hooked app with host ConfigReceiver so future
+        // rotate / camera-source broadcasts are delivered explicitly to this package.
+        mainHandler.postDelayed(() -> VideoManager.getConfig().requestConfig(context), 300);
+    }
+
+    private void snapshotCurrentState() {
+        synchronized (stateLock) {
+            ConfigManager config = VideoManager.getConfig();
+            lastOriginalCamera = SwitchablePreview.useOriginalCamera();
+            lastRotation = config.getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
+            lastVideo = config.getString(ConfigManager.KEY_SELECTED_VIDEO, "");
+            lastImage = config.getString(ConfigManager.KEY_SELECTED_IMAGE, "");
+            lastMode = config.getString(ConfigManager.KEY_REPLACE_MODE, ConfigManager.REPLACE_MODE_VIDEO);
+            lastFpd = config.getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false);
+            lastSourceType = config.getString(ConfigManager.KEY_MEDIA_SOURCE_TYPE, ConfigManager.MEDIA_SOURCE_LOCAL);
+            lastStreamUrl = config.getString(ConfigManager.KEY_STREAM_URL, "");
+        }
     }
 
     private void registerBroadcastReceiver(final Context context) {
@@ -130,58 +152,70 @@ public final class ConfigWatcher {
         if (configJson == null)
             return;
 
-        // Snapshot old values
-        String oldVideo = config.getString(ConfigManager.KEY_SELECTED_VIDEO, "");
-        String oldImage = config.getString(ConfigManager.KEY_SELECTED_IMAGE, "");
-        String oldMode = config.getString(ConfigManager.KEY_REPLACE_MODE, ConfigManager.REPLACE_MODE_VIDEO);
-        boolean oldFpd = config.getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false);
-        int oldRotation = config.getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
-        // Stream config snapshots
-        String oldSourceType = config.getString(ConfigManager.KEY_MEDIA_SOURCE_TYPE, ConfigManager.MEDIA_SOURCE_LOCAL);
-        String oldStreamUrl = config.getString(ConfigManager.KEY_STREAM_URL, "");
-
         config.updateConfigFromJSON(configJson);
-        notifyCameraSourceChanged();
+        dispatchConfigChanges(intent);
+    }
 
-        // Snapshot new values
-        String newVideo = config.getString(ConfigManager.KEY_SELECTED_VIDEO, "");
-        String newImage = config.getString(ConfigManager.KEY_SELECTED_IMAGE, "");
-        String newMode = config.getString(ConfigManager.KEY_REPLACE_MODE, ConfigManager.REPLACE_MODE_VIDEO);
-        boolean newFpd = config.getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false);
-        int newRotation = config.getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
-        // Stream config new values
-        String newSourceType = config.getString(ConfigManager.KEY_MEDIA_SOURCE_TYPE, ConfigManager.MEDIA_SOURCE_LOCAL);
-        String newStreamUrl = config.getString(ConfigManager.KEY_STREAM_URL, "");
+    private void dispatchConfigChanges(Intent broadcastIntent) {
+        boolean cameraSourceChanged;
+        boolean mediaChanged;
+        boolean rotationChanged;
+        int newRotation;
 
-        // Always extract video from Binder if attached
-        if (intent.hasExtra(IpcContract.EXTRA_VIDEO_BUNDLE)) {
-            extractVideoFromBinder(intent);
+        synchronized (stateLock) {
+            ConfigManager config = VideoManager.getConfig();
+            boolean newOriginal = SwitchablePreview.useOriginalCamera();
+            newRotation = config.getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
+            String newVideo = config.getString(ConfigManager.KEY_SELECTED_VIDEO, "");
+            String newImage = config.getString(ConfigManager.KEY_SELECTED_IMAGE, "");
+            String newMode = config.getString(ConfigManager.KEY_REPLACE_MODE, ConfigManager.REPLACE_MODE_VIDEO);
+            boolean newFpd = config.getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false);
+            String newSourceType = config.getString(ConfigManager.KEY_MEDIA_SOURCE_TYPE, ConfigManager.MEDIA_SOURCE_LOCAL);
+            String newStreamUrl = config.getString(ConfigManager.KEY_STREAM_URL, "");
+
+            cameraSourceChanged = (lastOriginalCamera != newOriginal);
+            rotationChanged = (lastRotation != newRotation);
+            mediaChanged = !lastVideo.equals(newVideo) ||
+                    !lastImage.equals(newImage) ||
+                    !lastMode.equals(newMode) ||
+                    (lastFpd != newFpd) ||
+                    !lastSourceType.equals(newSourceType) ||
+                    !lastStreamUrl.equals(newStreamUrl);
+
+            lastOriginalCamera = newOriginal;
+            lastRotation = newRotation;
+            lastVideo = newVideo;
+            lastImage = newImage;
+            lastMode = newMode;
+            lastFpd = newFpd;
+            lastSourceType = newSourceType;
+            lastStreamUrl = newStreamUrl;
         }
 
-        boolean mediaChanged = !oldVideo.equals(newVideo) ||
-                !oldImage.equals(newImage) ||
-                !oldMode.equals(newMode) ||
-                (oldFpd != newFpd) ||
-                !oldSourceType.equals(newSourceType) ||
-                !oldStreamUrl.equals(newStreamUrl);
+        // Only copy video over Binder on first sync or when media source actually changed;
+        // avoids blocking the main thread with an MP4 file copy on every rotate/toggle tap.
+        if (broadcastIntent != null
+                && broadcastIntent.hasExtra(IpcContract.EXTRA_VIDEO_BUNDLE)
+                && (mediaChanged || !hasExtractedInitialVideo)) {
+            hasExtractedInitialVideo = true;
+            extractVideoFromBinder(broadcastIntent);
+        }
 
+        if (cameraSourceChanged) {
+            LogUtil.log("【CS】配置更新: 相机源切换 useOriginalCamera=" + SwitchablePreview.useOriginalCamera());
+            callback.onCameraSourceChanged();
+        }
         if (mediaChanged) {
             VideoManager.updateVideoPath(false);
             callback.onMediaSourceChanged();
             LogUtil.log("【CS】配置更新: 媒体源变化，重启播放器");
-        } else if (oldRotation != newRotation) {
+        }
+        if (rotationChanged) {
             LogUtil.log("【CS】配置更新: 旋转 " + newRotation + "°");
             callback.onRotationChanged(newRotation);
-        } else {
-            LogUtil.log("【CS】配置更新: 无变化");
         }
-    }
-
-    private void notifyCameraSourceChanged() {
-        boolean original = SwitchablePreview.useOriginalCamera();
-        if (lastOriginalCamera != original) {
-            lastOriginalCamera = original;
-            callback.onCameraSourceChanged();
+        if (!cameraSourceChanged && !mediaChanged && !rotationChanged) {
+            LogUtil.log("【CS】配置更新: 无变化");
         }
     }
 

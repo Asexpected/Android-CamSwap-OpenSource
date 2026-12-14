@@ -12,8 +12,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -76,6 +78,53 @@ public class ConfigManager {
 
     // Fallback switch
     public static boolean ENABLE_LEGACY_FILE_ACCESS = true;
+
+    private static final String HOST_PACKAGE_NAME = "io.github.zensu357.camswap";
+    private static final String PREFS_ACTIVE_CLIENTS = "camswap_active_clients";
+    private static final String KEY_ACTIVE_PACKAGES = "active_packages";
+    private static final Set<String> activeClientPackages = Collections
+            .newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
+    /**
+     * Record a hooked client package in the host app so subsequent config updates
+     * (rotate, real/virtual switch, media switch) are sent via explicit foreground broadcasts.
+     */
+    public static void registerActiveClientPackage(Context context, String packageName) {
+        if (packageName == null || packageName.isEmpty() || HOST_PACKAGE_NAME.equals(packageName)) {
+            return;
+        }
+        activeClientPackages.add(packageName);
+        if (context != null && HOST_PACKAGE_NAME.equals(context.getPackageName())) {
+            try {
+                android.content.SharedPreferences prefs = context.getSharedPreferences(
+                        PREFS_ACTIVE_CLIENTS, Context.MODE_PRIVATE);
+                Set<String> stored = prefs.getStringSet(KEY_ACTIVE_PACKAGES, null);
+                Set<String> updated = stored != null ? new HashSet<>(stored) : new HashSet<>();
+                if (updated.add(packageName)) {
+                    prefs.edit().putStringSet(KEY_ACTIVE_PACKAGES, updated).apply();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static Set<String> getActiveClientPackages(Context context) {
+        Set<String> result = new HashSet<>(activeClientPackages);
+        if (context != null && HOST_PACKAGE_NAME.equals(context.getPackageName())) {
+            try {
+                android.content.SharedPreferences prefs = context.getSharedPreferences(
+                        PREFS_ACTIVE_CLIENTS, Context.MODE_PRIVATE);
+                Set<String> stored = prefs.getStringSet(KEY_ACTIVE_PACKAGES, null);
+                if (stored != null) {
+                    result.addAll(stored);
+                    activeClientPackages.addAll(stored);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        result.remove(HOST_PACKAGE_NAME);
+        return result;
+    }
 
     private final AtomicReference<JSONObject> configData = new AtomicReference<>(new JSONObject());
     private volatile long lastLoadedTime = 0;
@@ -227,9 +276,13 @@ public class ConfigManager {
      * Useful for cold start of target app when provider/file is inaccessible.
      */
     public void requestConfig(Context context) {
+        if (context == null) {
+            return;
+        }
         try {
             android.content.Intent intent = new android.content.Intent(IpcContract.ACTION_REQUEST_CONFIG);
-            intent.setPackage("io.github.zensu357.camswap"); // Explicit intent to wake up host receiver
+            intent.setPackage(HOST_PACKAGE_NAME); // Explicit intent to wake up host receiver
+            intent.addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND);
             intent.putExtra(IpcContract.EXTRA_REQUESTER_PACKAGE, context.getPackageName());
             context.sendBroadcast(intent);
             io.github.zensu357.camswap.utils.LogUtil.log("【CS】已发送配置请求广播 config request broadcast sent");
@@ -246,26 +299,37 @@ public class ConfigManager {
     }
 
     public void sendConfigBroadcast(Context context, String explicitTargetPackage) {
+        if (context == null) {
+            return;
+        }
         Set<String> targetPackages = new HashSet<>();
+        boolean isGlobalBroadcast = false;
         if (explicitTargetPackage != null && !explicitTargetPackage.isEmpty()) {
             targetPackages.add(explicitTargetPackage);
         } else {
-            targetPackages.addAll(getTargetPackages());
-        }
-
-        if (targetPackages.isEmpty()) {
-            sendConfigBroadcastInternal(context, null);
-            return;
+            Set<String> configured = getTargetPackages();
+            if (!configured.isEmpty()) {
+                targetPackages.addAll(configured);
+            } else {
+                isGlobalBroadcast = true;
+                targetPackages.addAll(getActiveClientPackages(context));
+            }
         }
 
         for (String targetPackage : targetPackages) {
             sendConfigBroadcastInternal(context, targetPackage);
+        }
+
+        // Also send one fallback implicit broadcast when targeting all scope apps
+        if (isGlobalBroadcast) {
+            sendConfigBroadcastInternal(context, null);
         }
     }
 
     private void sendConfigBroadcastInternal(Context context, String targetPackage) {
         try {
             android.content.Intent intent = new android.content.Intent(IpcContract.ACTION_UPDATE_CONFIG);
+            intent.addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND);
             if (targetPackage != null && !targetPackage.isEmpty()) {
                 intent.setPackage(targetPackage);
             }

@@ -133,6 +133,9 @@ public final class Camera2SessionHook {
     private final List<Surface> virtualSurfaces = new ArrayList<>();
     private final List<SurfaceTexture> virtualTextures = new ArrayList<>();
     private final Map<Surface, Surface> originalToVirtualMap = new ConcurrentHashMap<>();
+    private final Map<Surface, SurfaceTexture> originalToVirtualTextureMap = new ConcurrentHashMap<>();
+    private final Map<Long, SurfaceTexture> originalNativeToVirtualTextureMap = new ConcurrentHashMap<>();
+    private volatile long lastConfigSyncRequestMs = 0L;
     private HandlerThread virtualSurfaceDrainThread;
     private Handler virtualSurfaceDrainHandler;
     private boolean needRecreate;
@@ -162,6 +165,26 @@ public final class Camera2SessionHook {
     public final Map<Long, Surface> originalNativeToVirtualMap = new ConcurrentHashMap<>();
 
     /** Get the matched virtual surface for the original target surface. */
+    public synchronized SurfaceTexture getVirtualSurfaceTextureFor(Surface originalSurface) {
+        if (originalSurface != null) {
+            SurfaceTexture st = originalToVirtualTextureMap.get(originalSurface);
+            if (st != null) {
+                return st;
+            }
+            long handle = getSurfaceNativeHandle(originalSurface);
+            if (handle != 0L) {
+                st = originalNativeToVirtualTextureMap.get(handle);
+                if (st != null) {
+                    return st;
+                }
+            }
+            if (originalSurface.equals(previewSurface) && !virtualTextures.isEmpty()) {
+                return virtualTextures.get(0);
+            }
+        }
+        return null;
+    }
+
     public Surface getVirtualSurfaceFor(Surface originalSurface) {
         if (isCurrentSessionBypassed()) {
             return null;
@@ -275,7 +298,7 @@ public final class Camera2SessionHook {
     }
 
     public boolean isCurrentSessionBypassed() {
-        return bypassCurrentSession || SwitchablePreview.useOriginalCamera();
+        return bypassCurrentSession;
     }
 
     private void setBypassCurrentSession(boolean bypass) {
@@ -285,17 +308,19 @@ public final class Camera2SessionHook {
     /** Called by HookMain when the user toggles real/virtual camera at runtime. */
     public void onCameraSourceChanged() {
         boolean useOriginal = SwitchablePreview.useOriginalCamera();
-        LogUtil.log("【CS】Camera2 相机源切换: useOriginalCamera=" + useOriginal);
+        LogUtil.log("【CS】Camera2 实时切换相机源: useOriginalCamera=" + useOriginal);
+        playerManager.applyCameraSourceToCamera2();
         if (useOriginal) {
             yuvBridgeSessionReady = false;
-            pendingPlayback = false;
             stopAllWhatsAppYuvPumps();
             stopContinuousYuvPumper();
-            playerManager.releaseCamera2Resources();
-            releaseImageWriters(false);
-            setBypassCurrentSession(true);
         } else {
-            setBypassCurrentSession(false);
+            if (!isCurrentSessionBypassed()
+                    && (previewSurface != null || previewSurface1 != null
+                            || readerSurface != null || readerSurface1 != null)) {
+                markYuvBridgeSessionReadyIfPossible();
+                startContinuousYuvPumper();
+            }
         }
     }
 
@@ -315,10 +340,10 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     isReleasing = false;
-                    needRecreate = true;
-                    createVirtualSurface();
                     playerManager.releaseCamera2Resources();
                     releaseImageWriters(false);
+                    needRecreate = true;
+                    createVirtualSurface();
                     previewSurface1 = null;
                     readerSurface1 = null;
                     readerSurface = null;
@@ -335,14 +360,10 @@ public final class Camera2SessionHook {
                     LogUtil.log("【CS】打开相机C2");
 
                     VideoManager.getConfig().forceReload();
-                    if (SwitchablePreview.useOriginalCamera()) {
-                        setBypassCurrentSession(true);
-                        yuvBridgeSessionReady = false;
-                        if (args[0] != null) {
-                            hookAllCreateSessionVariants(args[0].getClass());
-                        }
-                        LogUtil.log("【CS】当前为真实相机模式，旁路本次 Camera2 会话");
-                        return chain.proceed(args);
+                    long nowMs = SystemClock.elapsedRealtime();
+                    if (HookMain.toast_content != null && nowMs - lastConfigSyncRequestMs > 10000L) {
+                        lastConfigSyncRequestMs = nowMs;
+                        VideoManager.getConfig().requestConfig(HookMain.toast_content);
                     }
 
                     File file = HookGuards.getCurrentVideoFile();
@@ -463,10 +484,17 @@ public final class Camera2SessionHook {
         lastInitPreview = previewSurface;
         lastInitPreview1 = previewSurface1;
         pendingPlayback = false;
+        SurfaceTexture previewCamTex = getVirtualSurfaceTextureFor(previewSurface);
+        SurfaceTexture previewCamTex1 = getVirtualSurfaceTextureFor(previewSurface1);
+        if (previewCamTex1 == previewCamTex) {
+            previewCamTex1 = null;
+        }
         playerManager.initCamera2Players(readerSurface, readerSurface1,
-                previewSurface, previewSurface1);
-        markYuvBridgeSessionReadyIfPossible();
-        startContinuousYuvPumper();
+                previewSurface, previewSurface1, previewCamTex, previewCamTex1);
+        if (!SwitchablePreview.useOriginalCamera()) {
+            markYuvBridgeSessionReadyIfPossible();
+            startContinuousYuvPumper();
+        }
 
         int userRotation = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
         MediaPlayerManager pm = HookMain.playerManager;
@@ -782,6 +810,8 @@ public final class Camera2SessionHook {
         virtualTextures.clear();
         originalToVirtualMap.clear();
         originalNativeToVirtualMap.clear();
+        originalToVirtualTextureMap.clear();
+        originalNativeToVirtualTextureMap.clear();
     }
 
     private synchronized Surface createVirtualSurface(int index) {
@@ -792,20 +822,30 @@ public final class Camera2SessionHook {
         ensureVirtualDrainThread();
         while (virtualSurfaces.size() <= index) {
             int texIndex = 15 + virtualSurfaces.size();
-            SurfaceTexture vt = new SurfaceTexture(texIndex);
-            vt.setDefaultBufferSize(1920, 1080);
-            vt.setOnFrameAvailableListener(st -> {
+            SurfaceTexture vt;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vt = new SurfaceTexture(false);
+            } else {
+                vt = new SurfaceTexture(texIndex);
                 try {
-                    st.updateTexImage();
-                } catch (Exception ignored) {
+                    vt.detachFromGLContext();
+                } catch (Throwable ignored) {
                 }
-            }, virtualSurfaceDrainHandler);
+            }
+            vt.setDefaultBufferSize(1920, 1080);
             Surface vs = new Surface(vt);
             virtualTextures.add(vt);
             virtualSurfaces.add(vs);
             LogUtil.log("【CS】创建虚拟Surface[" + (virtualSurfaces.size() - 1) + "]: " + vs);
         }
         return virtualSurfaces.get(index);
+    }
+
+    private synchronized SurfaceTexture getVirtualTextureAt(int index) {
+        if (index >= 0 && index < virtualTextures.size()) {
+            return virtualTextures.get(index);
+        }
+        return null;
     }
 
     private Surface createVirtualSurface() {
@@ -829,22 +869,34 @@ public final class Camera2SessionHook {
                     boolean isPreview = (virtualIndex == 0 && !isJpeg);
 
                     if (isPreview) {
-                        Surface vSurface = createVirtualSurface(virtualIndex++);
+                        int idx = virtualIndex++;
+                        Surface vSurface = createVirtualSurface(idx);
+                        SurfaceTexture vTex = getVirtualTextureAt(idx);
                         originalToVirtualMap.put(surface, vSurface);
+                        if (vTex != null) originalToVirtualTextureMap.put(surface, vTex);
                         long handle = getSurfaceNativeHandle(surface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
+                        if (handle != 0L) {
+                            originalNativeToVirtualMap.put(handle, vSurface);
+                            if (vTex != null) originalNativeToVirtualTextureMap.put(handle, vTex);
+                        }
                         rememberPreviewSurface(surface);
                         rewritten.add(vSurface);
-                        LogUtil.log("【CS】SessionSurfaces 替换主预览 Surface -> virtual[0]: " + surface);
-                    } else if (isYuv) {
-                        Surface vSurface = createVirtualSurface(virtualIndex++);
+                        LogUtil.log("【CS】SessionSurfaces 替换主预览 Surface -> virtual[" + idx + "]: " + surface);
+                    } else if (isYuv && !SwitchablePreview.useOriginalCamera()) {
+                        int idx = virtualIndex++;
+                        Surface vSurface = createVirtualSurface(idx);
+                        SurfaceTexture vTex = getVirtualTextureAt(idx);
                         originalToVirtualMap.put(surface, vSurface);
+                        if (vTex != null) originalToVirtualTextureMap.put(surface, vTex);
                         long handle = getSurfaceNativeHandle(surface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
+                        if (handle != 0L) {
+                            originalNativeToVirtualMap.put(handle, vSurface);
+                            if (vTex != null) originalNativeToVirtualTextureMap.put(handle, vTex);
+                        }
                         rememberReaderPlaybackSurface(surface);
                         sessionKeptYuvSurfaces.add(surface);
                         rewritten.add(vSurface);
-                        LogUtil.log("【CS】SessionSurfaces [方案一替身置换] 替换 YUV Reader Surface -> virtual[" + (virtualIndex - 1) + "]: " + surface);
+                        LogUtil.log("【CS】SessionSurfaces [方案一替身置换] 替换 YUV Reader Surface -> virtual[" + idx + "]: " + surface);
                     } else {
                         rewritten.add(surface);
                         LogUtil.log("【CS】SessionSurfaces 保留真实辅助/JPEG Surface: " + surface);
@@ -884,26 +936,38 @@ public final class Camera2SessionHook {
                 boolean isPreview = (virtualIndex == 0 && !isJpeg);
 
                 if (isPreview) {
-                    Surface vSurface = createVirtualSurface(virtualIndex++);
+                    int idx = virtualIndex++;
+                    Surface vSurface = createVirtualSurface(idx);
+                    SurfaceTexture vTex = getVirtualTextureAt(idx);
                     if (originalSurface != null) {
                         originalToVirtualMap.put(originalSurface, vSurface);
+                        if (vTex != null) originalToVirtualTextureMap.put(originalSurface, vTex);
                         long handle = getSurfaceNativeHandle(originalSurface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
+                        if (handle != 0L) {
+                            originalNativeToVirtualMap.put(handle, vSurface);
+                            if (vTex != null) originalNativeToVirtualTextureMap.put(handle, vTex);
+                        }
                         rememberPreviewSurface(originalSurface);
                     }
                     rewritten.add(createOutputConfiguration(config, vSurface, packageName));
-                    LogUtil.log("【CS】OutputConfig 替换主预览 Surface -> virtual[0]: " + originalSurface);
-                } else if (isYuv) {
-                    Surface vSurface = createVirtualSurface(virtualIndex++);
+                    LogUtil.log("【CS】OutputConfig 替换主预览 Surface -> virtual[" + idx + "]: " + originalSurface);
+                } else if (isYuv && !SwitchablePreview.useOriginalCamera()) {
+                    int idx = virtualIndex++;
+                    Surface vSurface = createVirtualSurface(idx);
+                    SurfaceTexture vTex = getVirtualTextureAt(idx);
                     if (originalSurface != null) {
                         originalToVirtualMap.put(originalSurface, vSurface);
+                        if (vTex != null) originalToVirtualTextureMap.put(originalSurface, vTex);
                         long handle = getSurfaceNativeHandle(originalSurface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
+                        if (handle != 0L) {
+                            originalNativeToVirtualMap.put(handle, vSurface);
+                            if (vTex != null) originalNativeToVirtualTextureMap.put(handle, vTex);
+                        }
                         rememberReaderPlaybackSurface(originalSurface);
                         sessionKeptYuvSurfaces.add(originalSurface);
                     }
                     rewritten.add(createOutputConfiguration(config, vSurface, packageName));
-                    LogUtil.log("【CS】OutputConfig [方案一替身置换] 替换 YUV Reader Surface -> virtual[" + (virtualIndex - 1) + "]: " + originalSurface);
+                    LogUtil.log("【CS】OutputConfig [方案一替身置换] 替换 YUV Reader Surface -> virtual[" + idx + "]: " + originalSurface);
                 } else {
                     rewritten.add(createOutputConfiguration(config, originalSurface, packageName));
                     LogUtil.log("【CS】OutputConfig 保留真实辅助/JPEG Surface: " + originalSurface);
@@ -1057,8 +1121,7 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] != null) {
-                        if (SwitchablePreview.useOriginalCamera()
-                                || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                        if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                             setBypassCurrentSession(true);
                             yuvBridgeSessionReady = false;
                             return chain.proceed(args);
@@ -1094,8 +1157,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[0] != null) {
-                            if (SwitchablePreview.useOriginalCamera()
-                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
@@ -1130,8 +1192,7 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] != null) {
-                        if (SwitchablePreview.useOriginalCamera()
-                                || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                        if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                             setBypassCurrentSession(true);
                             yuvBridgeSessionReady = false;
                             return chain.proceed(args);
@@ -1167,8 +1228,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[1] != null) {
-                            if (SwitchablePreview.useOriginalCamera()
-                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
@@ -1206,8 +1266,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[1] != null) {
-                            if (SwitchablePreview.useOriginalCamera()
-                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
@@ -1243,8 +1302,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[0] != null) {
-                            if (SwitchablePreview.useOriginalCamera()
-                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
@@ -1377,7 +1435,7 @@ public final class Camera2SessionHook {
             return;
         }
         ImageReader imageReader = (ImageReader) imageReaderObj;
-        if (isCurrentSessionBypassed()) {
+        if (SwitchablePreview.useOriginalCamera() || isCurrentSessionBypassed()) {
             stopWhatsAppYuvPump(imageReader);
             return;
         }
@@ -2471,7 +2529,7 @@ public final class Camera2SessionHook {
     }
 
     public boolean replaceJpegImageIfNeeded(Object imageReader, Image image) {
-        if (isCurrentSessionBypassed()) {
+        if (SwitchablePreview.useOriginalCamera() || isCurrentSessionBypassed()) {
             return false;
         }
         if (imageReader == null || image == null) {
@@ -2571,6 +2629,9 @@ public final class Camera2SessionHook {
      * 纳秒级单调递增 PTS + 严格 RowStride 内存跨距对齐的 Direct YUV 帧注入
      */
     public boolean pumpDirectYuvFrame(Surface targetSurface) {
+        if (SwitchablePreview.useOriginalCamera() || isCurrentSessionBypassed()) {
+            return false;
+        }
         if (targetSurface == null || !targetSurface.isValid() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return false;
         }
@@ -2742,7 +2803,7 @@ public final class Camera2SessionHook {
     }
 
     public void createOrPumpImage(Surface targetSurface) {
-        if (isCurrentSessionBypassed()) {
+        if (SwitchablePreview.useOriginalCamera() || isCurrentSessionBypassed()) {
             return;
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M)

@@ -167,14 +167,17 @@ public class Camera2Handler implements ICameraHandler {
                                 + " -> 虚拟Surface: " + vSurface);
                         args[0] = vSurface;
                     } else if (isYuv) {
-                        HookMain.camera2Hook.pumpDirectYuvFrame(targetSurface);
                         Surface vSurface = HookMain.camera2Hook.getVirtualSurfaceFor(targetSurface);
-                        if (vSurface == null || !vSurface.isValid()) {
-                            vSurface = HookMain.camera2Hook.getVirtualSurface();
+                        if (vSurface != null && vSurface.isValid()) {
+                            if (!SwitchablePreview.useOriginalCamera()) {
+                                HookMain.camera2Hook.pumpDirectYuvFrame(targetSurface);
+                            }
+                            LogUtil.log("【CS】【addTarget】重定向 YUV Reader 目标 -> 原始Surface: " + targetSurface
+                                    + " -> 虚拟Surface: " + vSurface);
+                            args[0] = vSurface;
+                        } else {
+                            LogUtil.log("【CS】【addTarget】保留真实 YUV Reader 目标: " + targetSurface);
                         }
-                        LogUtil.log("【CS】【addTarget】重定向 YUV Reader 目标 -> 原始Surface: " + targetSurface
-                                + " -> 虚拟Surface: " + vSurface);
-                        args[0] = vSurface;
                     } else {
                         LogUtil.log("【CS】【addTarget】保留真实辅助流/JPEG目标: " + targetSurface);
                     }
