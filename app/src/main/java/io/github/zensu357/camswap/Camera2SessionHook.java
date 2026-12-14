@@ -163,6 +163,9 @@ public final class Camera2SessionHook {
 
     /** Get the matched virtual surface for the original target surface. */
     public Surface getVirtualSurfaceFor(Surface originalSurface) {
+        if (isCurrentSessionBypassed()) {
+            return null;
+        }
         if (originalSurface != null) {
             Surface vs = originalToVirtualMap.get(originalSurface);
             if (vs != null && vs.isValid()) {
@@ -272,11 +275,28 @@ public final class Camera2SessionHook {
     }
 
     public boolean isCurrentSessionBypassed() {
-        return bypassCurrentSession;
+        return bypassCurrentSession || SwitchablePreview.useOriginalCamera();
     }
 
     private void setBypassCurrentSession(boolean bypass) {
         bypassCurrentSession = bypass;
+    }
+
+    /** Called by HookMain when the user toggles real/virtual camera at runtime. */
+    public void onCameraSourceChanged() {
+        boolean useOriginal = SwitchablePreview.useOriginalCamera();
+        LogUtil.log("【CS】Camera2 相机源切换: useOriginalCamera=" + useOriginal);
+        if (useOriginal) {
+            yuvBridgeSessionReady = false;
+            pendingPlayback = false;
+            stopAllWhatsAppYuvPumps();
+            stopContinuousYuvPumper();
+            playerManager.releaseCamera2Resources();
+            releaseImageWriters(false);
+            setBypassCurrentSession(true);
+        } else {
+            setBypassCurrentSession(false);
+        }
     }
 
     /** Called by Camera2Handler when onOpened fires on the state callback class. */
@@ -313,6 +333,17 @@ public final class Camera2SessionHook {
                     lastInitPreview = null;
                     lastInitPreview1 = null;
                     LogUtil.log("【CS】打开相机C2");
+
+                    VideoManager.getConfig().forceReload();
+                    if (SwitchablePreview.useOriginalCamera()) {
+                        setBypassCurrentSession(true);
+                        yuvBridgeSessionReady = false;
+                        if (args[0] != null) {
+                            hookAllCreateSessionVariants(args[0].getClass());
+                        }
+                        LogUtil.log("【CS】当前为真实相机模式，旁路本次 Camera2 会话");
+                        return chain.proceed(args);
+                    }
 
                     File file = HookGuards.getCurrentVideoFile();
                     // If video not found, provider may have started since init —
@@ -401,6 +432,10 @@ public final class Camera2SessionHook {
 
     /** Start video playback on all current surfaces. */
     public void startPlayback() {
+        if (isCurrentSessionBypassed()) {
+            pendingPlayback = false;
+            return;
+        }
         if (readerSurface == null && readerSurface1 == null
                 && previewSurface == null && previewSurface1 == null) {
             LogUtil.w("【CS】【SessionHook】【延迟播放】所有播放目标 Surface 均为 null，等待 addTarget 分发..."
@@ -634,6 +669,9 @@ public final class Camera2SessionHook {
     }
 
     public void rememberPreviewSurface(Surface surface) {
+        if (isCurrentSessionBypassed()) {
+            return;
+        }
         if (surface == null || isTrackedReaderSurface(surface)) {
             return;
         }
@@ -652,6 +690,9 @@ public final class Camera2SessionHook {
     }
 
     public void rememberReaderPlaybackSurface(Surface surface) {
+        if (isCurrentSessionBypassed()) {
+            return;
+        }
         if (!shouldUseReaderPlaybackSurfaceForPackage(getCurrentPackageName())) {
             return;
         }
@@ -699,6 +740,9 @@ public final class Camera2SessionHook {
     }
 
     public void markPendingJpegCapture(Surface surface) {
+        if (isCurrentSessionBypassed()) {
+            return;
+        }
         if (shouldKeepRealReaderSurface(surface)) {
             pendingJpegSurfaces.add(surface);
             pendingPhotoSurface = surface;
@@ -1013,7 +1057,9 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] != null) {
-                        if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                        if (SwitchablePreview.useOriginalCamera()
+                                || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            setBypassCurrentSession(true);
                             yuvBridgeSessionReady = false;
                             return chain.proceed(args);
                         }
@@ -1048,7 +1094,9 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[0] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (SwitchablePreview.useOriginalCamera()
+                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                                setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1082,7 +1130,9 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] != null) {
-                        if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                        if (SwitchablePreview.useOriginalCamera()
+                                || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            setBypassCurrentSession(true);
                             yuvBridgeSessionReady = false;
                             return chain.proceed(args);
                         }
@@ -1117,7 +1167,9 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[1] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (SwitchablePreview.useOriginalCamera()
+                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                                setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1154,7 +1206,9 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[1] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (SwitchablePreview.useOriginalCamera()
+                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                                setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1189,7 +1243,9 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[0] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (SwitchablePreview.useOriginalCamera()
+                                    || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                                setBypassCurrentSession(true);
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1321,6 +1377,10 @@ public final class Camera2SessionHook {
             return;
         }
         ImageReader imageReader = (ImageReader) imageReaderObj;
+        if (isCurrentSessionBypassed()) {
+            stopWhatsAppYuvPump(imageReader);
+            return;
+        }
         Surface surface = imageReader.getSurface();
         boolean isYuv = false;
         try {
@@ -2411,6 +2471,9 @@ public final class Camera2SessionHook {
     }
 
     public boolean replaceJpegImageIfNeeded(Object imageReader, Image image) {
+        if (isCurrentSessionBypassed()) {
+            return false;
+        }
         if (imageReader == null || image == null) {
             return false;
         }
@@ -2679,6 +2742,9 @@ public final class Camera2SessionHook {
     }
 
     public void createOrPumpImage(Surface targetSurface) {
+        if (isCurrentSessionBypassed()) {
+            return;
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
             return;
         try {
