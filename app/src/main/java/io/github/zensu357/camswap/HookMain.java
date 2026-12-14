@@ -133,7 +133,16 @@ public class HookMain {
             configWatcher = new ConfigWatcher(new ConfigWatcher.Callback() {
                 @Override
                 public void onMediaSourceChanged() {
-                    if (!SwitchablePreview.useOriginalCamera()) playerManager.restartAll();
+                    if (!SwitchablePreview.useOriginalCamera()) {
+                        playerManager.restartAll();
+                        if (hw_decode_obj != null) {
+                            try {
+                                hw_decode_obj.reset(VideoManager.getCurrentVideoPath());
+                            } catch (Throwable t) {
+                                LogUtil.log("【CS】重置 Camera1 帧解码器失败: " + t);
+                            }
+                        }
+                    }
                     camera2Hook.restartYuvDecoderForSourceChange();
                 }
 

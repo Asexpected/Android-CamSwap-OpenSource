@@ -9,6 +9,8 @@ import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.io.File;
+
 import io.github.zensu357.camswap.utils.LogUtil;
 import io.github.zensu357.camswap.utils.VideoManager;
 
@@ -28,6 +30,7 @@ public final class ConfigWatcher {
 
     private final Callback callback;
     private final Object stateLock = new Object();
+    private volatile Context appContext;
     private android.database.ContentObserver configObserver;
     private FileObserver configFileObserver;
 
@@ -39,7 +42,7 @@ public final class ConfigWatcher {
     private boolean lastFpd = false;
     private String lastSourceType = ConfigManager.MEDIA_SOURCE_LOCAL;
     private String lastStreamUrl = "";
-    private volatile boolean hasExtractedInitialVideo = false;
+    private volatile String lastExtractedMediaKey = "";
 
     public ConfigWatcher(Callback callback) {
         this.callback = callback;
@@ -53,8 +56,16 @@ public final class ConfigWatcher {
         if (configObserver != null)
             return; // already initialized
 
+        this.appContext = context != null ? context.getApplicationContext() : null;
         LogUtil.log("【CS】初始化配置监听");
         snapshotCurrentState();
+
+        // If ContentProvider is available and force_private_dir is off, remove any stale
+        // vcam_private.mp4 so VideoManager.getVideoPFD() always reads the latest video from Provider.
+        if (VideoManager.isProviderAvailable()
+                && !VideoManager.getConfig().getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false)) {
+            deletePrivateCachedVideo();
+        }
 
         Handler mainHandler = new Handler(Looper.getMainLooper());
         configObserver = new android.database.ContentObserver(mainHandler) {
@@ -104,7 +115,7 @@ public final class ConfigWatcher {
         registerBroadcastReceiver(context);
 
         // Always register this hooked app with host ConfigReceiver immediately so future
-        // rotate / camera-source / session broadcasts are delivered explicitly to this package.
+        // rotate / camera-source / next-video broadcasts are delivered explicitly to this package.
         mainHandler.post(() -> VideoManager.getConfig().requestConfig(context));
     }
 
@@ -156,20 +167,38 @@ public final class ConfigWatcher {
         dispatchConfigChanges(intent);
     }
 
+    private void deletePrivateCachedVideo() {
+        Context ctx = appContext != null ? appContext : HookMain.toast_content;
+        if (ctx == null) {
+            return;
+        }
+        try {
+            File privateVideo = new File(ctx.getFilesDir(), "vcam_private.mp4");
+            if (privateVideo.exists()) {
+                boolean deleted = privateVideo.delete();
+                LogUtil.log("【CS】清理旧私有视频缓存 vcam_private.mp4: " + deleted);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void dispatchConfigChanges(Intent broadcastIntent) {
         boolean cameraSourceChanged;
         boolean mediaChanged;
         boolean rotationChanged;
+        boolean newOriginal;
+        boolean newFpd;
         int newRotation;
+        String currentMediaKey;
 
         synchronized (stateLock) {
             ConfigManager config = VideoManager.getConfig();
-            boolean newOriginal = SwitchablePreview.useOriginalCamera();
+            newOriginal = SwitchablePreview.useOriginalCamera();
             newRotation = config.getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
             String newVideo = config.getString(ConfigManager.KEY_SELECTED_VIDEO, "");
             String newImage = config.getString(ConfigManager.KEY_SELECTED_IMAGE, "");
             String newMode = config.getString(ConfigManager.KEY_REPLACE_MODE, ConfigManager.REPLACE_MODE_VIDEO);
-            boolean newFpd = config.getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false);
+            newFpd = config.getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false);
             String newSourceType = config.getString(ConfigManager.KEY_MEDIA_SOURCE_TYPE, ConfigManager.MEDIA_SOURCE_LOCAL);
             String newStreamUrl = config.getString(ConfigManager.KEY_STREAM_URL, "");
 
@@ -190,23 +219,46 @@ public final class ConfigWatcher {
             lastFpd = newFpd;
             lastSourceType = newSourceType;
             lastStreamUrl = newStreamUrl;
+
+            currentMediaKey = newVideo + "|" + newImage + "|" + newMode + "|" + newFpd
+                    + "|" + newSourceType + "|" + newStreamUrl;
         }
 
-        // Only copy video over Binder when virtual camera is actually active and needed;
-        // keeps pure native camera mode completely untouched with zero background I/O.
-        if (!SwitchablePreview.useOriginalCamera()
-                && broadcastIntent != null
-                && broadcastIntent.hasExtra(IpcContract.EXTRA_VIDEO_BUNDLE)
-                && (mediaChanged || !hasExtractedInitialVideo)) {
-            hasExtractedInitialVideo = true;
-            extractVideoFromBinder(broadcastIntent);
+        boolean providerAvailable = VideoManager.isProviderAvailable();
+        boolean binderUpdatedPrivateVideo = false;
+
+        if (!newOriginal) {
+            if (providerAvailable && !newFpd) {
+                // Provider can serve the latest video directly without stale private cache blocking it.
+                if (mediaChanged || cameraSourceChanged) {
+                    deletePrivateCachedVideo();
+                    lastExtractedMediaKey = "";
+                }
+            } else {
+                // Need private cache (force_private_dir enabled, or Provider unavailable in sandboxed app).
+                if (broadcastIntent != null && broadcastIntent.hasExtra(IpcContract.EXTRA_VIDEO_BUNDLE)) {
+                    if (!currentMediaKey.equals(lastExtractedMediaKey)) {
+                        // Delete old cache first so equal-size videos/pseudo-videos are never skipped.
+                        deletePrivateCachedVideo();
+                        if (extractVideoFromBinder(broadcastIntent)) {
+                            lastExtractedMediaKey = currentMediaKey;
+                            binderUpdatedPrivateVideo = true;
+                        }
+                    }
+                } else if (mediaChanged && providerAvailable) {
+                    // ContentObserver fired first with force_private_dir=true: clear stale cache so
+                    // VideoManager.updateVideoPath(false) copies the fresh video from URI_VIDEO.
+                    deletePrivateCachedVideo();
+                    lastExtractedMediaKey = "";
+                }
+            }
         }
 
         if (cameraSourceChanged) {
-            LogUtil.log("【CS】配置更新: 相机源切换 useOriginalCamera=" + SwitchablePreview.useOriginalCamera());
+            LogUtil.log("【CS】配置更新: 相机源切换 useOriginalCamera=" + newOriginal);
             callback.onCameraSourceChanged();
         }
-        if (mediaChanged) {
+        if (mediaChanged || binderUpdatedPrivateVideo) {
             VideoManager.updateVideoPath(false);
             callback.onMediaSourceChanged();
             LogUtil.log("【CS】配置更新: 媒体源变化，重启播放器");
@@ -215,20 +267,20 @@ public final class ConfigWatcher {
             LogUtil.log("【CS】配置更新: 旋转 " + newRotation + "°");
             callback.onRotationChanged(newRotation);
         }
-        if (!cameraSourceChanged && !mediaChanged && !rotationChanged) {
+        if (!cameraSourceChanged && !mediaChanged && !binderUpdatedPrivateVideo && !rotationChanged) {
             LogUtil.log("【CS】配置更新: 无变化");
         }
     }
 
-    private void extractVideoFromBinder(Intent intent) {
+    private boolean extractVideoFromBinder(Intent intent) {
         android.os.Bundle bundle = intent.getBundleExtra(IpcContract.EXTRA_VIDEO_BUNDLE);
         if (bundle == null) {
-            return;
+            return false;
         }
         android.os.IBinder binder = bundle.getBinder(IpcContract.EXTRA_VIDEO_BINDER);
         if (binder == null) {
             LogUtil.log("【CS】video_binder 为 null");
-            return;
+            return false;
         }
         android.os.Parcel data = android.os.Parcel.obtain();
         android.os.Parcel reply = android.os.Parcel.obtain();
@@ -242,6 +294,7 @@ public final class ConfigWatcher {
                     LogUtil.log("【CS】Binder 视频 FD 已获取，拷贝到私有目录");
                     VideoManager.copyToPrivateDir(pfd);
                     pfd.close();
+                    return true;
                 } else {
                     LogUtil.log("【CS】Binder PFD 为 null");
                 }
@@ -252,5 +305,6 @@ public final class ConfigWatcher {
             data.recycle();
             reply.recycle();
         }
+        return false;
     }
 }

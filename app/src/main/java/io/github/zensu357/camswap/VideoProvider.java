@@ -89,13 +89,8 @@ public class VideoProvider extends ContentProvider {
         }
         String lastPathSegment = uri.getLastPathSegment();
         if (IpcContract.PATH_CONFIG.equals(lastPathSegment)) {
-            configManager.reload();
-            // If configData is still empty after reload, try force reload once more
+            configManager.forceReload();
             org.json.JSONObject data = configManager.getConfigData();
-            if (data == null || data.length() == 0) {
-                configManager.forceReload();
-                data = configManager.getConfigData();
-            }
             android.database.MatrixCursor cursor = new android.database.MatrixCursor(
                     new String[] { "key", "value", "type" });
             if (data == null) {
@@ -160,7 +155,7 @@ public class VideoProvider extends ContentProvider {
         if (!isCallerAllowed()) {
             throw new FileNotFoundException("Caller not allowed");
         }
-        configManager.reload();
+        configManager.forceReload();
 
         String lastSeg = uri.getLastPathSegment();
 
@@ -297,7 +292,7 @@ public class VideoProvider extends ContentProvider {
             denied.putBoolean(IpcContract.EXTRA_CHANGED, false);
             return denied;
         }
-        configManager.reload();
+        configManager.forceReload();
         boolean changed = false;
 
         try {
@@ -345,11 +340,18 @@ public class VideoProvider extends ContentProvider {
             }
         }
 
-        int newIndex = (currentIndex == -1) ? 0
-                : (next ? (currentIndex + 1) % files.length : (currentIndex - 1 + files.length) % files.length);
+        int newIndex;
+        if (currentIndex == -1) {
+            newIndex = (files.length > 1 && next) ? 1 : 0;
+        } else {
+            newIndex = next
+                    ? (currentIndex + 1) % files.length
+                    : (currentIndex - 1 + files.length) % files.length;
+        }
 
         String newVideoName = files[newIndex].getName();
         configManager.setString(ConfigManager.KEY_SELECTED_VIDEO, newVideoName);
+        Log.d("VideoProvider", "switchVideo: " + selectedVideo + " -> " + newVideoName);
         return true;
     }
 
@@ -365,7 +367,11 @@ public class VideoProvider extends ContentProvider {
         if (files == null || files.length == 0)
             return false;
 
+        String selectedVideo = configManager.getString(ConfigManager.KEY_SELECTED_VIDEO, null);
         int index = java.util.concurrent.ThreadLocalRandom.current().nextInt(files.length);
+        if (files.length > 1 && selectedVideo != null && files[index].getName().equals(selectedVideo)) {
+            index = (index + 1) % files.length;
+        }
         configManager.setString(ConfigManager.KEY_SELECTED_VIDEO, files[index].getName());
         return true;
     }

@@ -70,7 +70,8 @@ public final class ControlActionHelper {
             }
         }
 
-        int newIndex = currentIndex == -1 ? 0
+        int newIndex = currentIndex == -1
+                ? ((files.length > 1 && next) ? 1 : 0)
                 : (next ? (currentIndex + 1) % files.length : (currentIndex - 1 + files.length) % files.length);
         configManager.setString(ConfigManager.KEY_SELECTED_VIDEO, files[newIndex].getName());
         return true;

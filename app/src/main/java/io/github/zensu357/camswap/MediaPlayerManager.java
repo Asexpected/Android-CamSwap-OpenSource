@@ -366,26 +366,47 @@ public final class MediaPlayerManager {
             } else {
                 // Local mode: restart individual MediaPlayers
                 VideoManager.checkProviderAvailability();
-                restartSinglePlayer(mplayer1, c1_renderer_holder, "mplayer1");
-                restartSinglePlayer(mMediaPlayer, c1_renderer_texture, "mMediaPlayer");
-                restartSinglePlayer(c2_reader_player, c2_reader_renderer, "c2_reader_player");
-                restartSinglePlayer(c2_reader_player_1, c2_reader_renderer_1, "c2_reader_player_1");
-                restartSinglePlayer(c2_player, c2_renderer, "c2_player");
-                restartSinglePlayer(c2_player_1, c2_renderer_1, "c2_player_1");
+                boolean playSound = VideoManager.getConfig().getBoolean(ConfigManager.KEY_PLAY_VIDEO_SOUND, false);
+                Surface c1HolderSurface = (HookMain.ori_holder != null) ? HookMain.ori_holder.getSurface() : null;
+                restartSinglePlayer(mplayer1, c1_renderer_holder, null, c1HolderSurface, "mplayer1", playSound);
+                restartSinglePlayer(mMediaPlayer, c1_renderer_texture, null, HookMain.mSurface, "mMediaPlayer", playSound);
+                restartSinglePlayer(c2_reader_player, c2_reader_renderer, c2_reader_relay, lastC2ReaderSurface, "c2_reader_player", false);
+                restartSinglePlayer(c2_reader_player_1, c2_reader_renderer_1, c2_reader_relay_1, lastC2ReaderSurface1, "c2_reader_player_1", false);
+                restartSinglePlayer(c2_player, c2_renderer, c2_relay, lastC2PreviewSurface, "c2_player", playSound);
+                restartSinglePlayer(c2_player_1, c2_renderer_1, c2_relay_1, lastC2PreviewSurface1, "c2_player_1", playSound);
             }
         }
     }
 
-    private void restartSinglePlayer(MediaPlayer player, GLVideoRenderer renderer, String tag) {
+    private void restartSinglePlayer(MediaPlayer player, GLVideoRenderer renderer,
+            SurfaceRelay relay, Surface fallbackSurface, String tag, boolean playSound) {
         if (player == null)
             return;
         try {
-            if (player.isPlaying())
-                player.stop();
+            try {
+                if (player.isPlaying())
+                    player.stop();
+            } catch (IllegalStateException ignored) {
+            }
             player.reset();
+            player.setLooping(true);
+            float volume = (playSound && !SwitchablePreview.useOriginalCamera()) ? 1f : 0f;
+            player.setVolume(volume, volume);
+
+            int rotation = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
             if (renderer != null && renderer.isInitialized()) {
                 player.setSurface(renderer.getInputSurface());
+                renderer.setRotation(rotation);
+            } else if (relay != null) {
+                player.setSurface(relay.getInputSurface());
+                try {
+                    relay.setRotation(rotation);
+                } catch (Throwable ignored) {
+                }
+            } else if (fallbackSurface != null && fallbackSurface.isValid()) {
+                player.setSurface(fallbackSurface);
             }
+
             android.os.ParcelFileDescriptor pfd = VideoManager.getVideoPFD();
             if (pfd != null) {
                 bindPfd(player, pfd);
@@ -396,6 +417,8 @@ public final class MediaPlayerManager {
             }
             player.prepare();
             player.start();
+            markCamera2PlaybackStarted(player, tag);
+            LogUtil.log("【CS】重启 " + tag + " 成功");
         } catch (Exception e) {
             LogUtil.log("【CS】重启 " + tag + " 失败: " + android.util.Log.getStackTraceString(e));
         }
