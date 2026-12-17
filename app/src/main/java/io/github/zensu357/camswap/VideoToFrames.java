@@ -9,10 +9,10 @@ import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
-import android.util.Log;
+import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 
-import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -34,9 +34,25 @@ public class VideoToFrames implements Runnable {
     private int mVideoRotation = 0;
 
     private String videoFilePath;
+    private FileDescriptor videoFd;
+    private ParcelFileDescriptor videoPfd;
     private Throwable throwable;
     private Thread childThread;
     private Surface play_surf;
+
+    private int targetWidth = 0;
+    private int targetHeight = 0;
+
+    // 复用缩放查找表，避免每帧重复计算与分配
+    private int cachedSrcW = -1;
+    private int cachedSrcH = -1;
+    private int cachedDstW = -1;
+    private int cachedDstH = -1;
+    private int cachedCropX = 0;
+    private int cachedCropY = 0;
+    private int cachedScaleY_fp = 0;
+    private int[] cachedXMap;
+    private int[] cachedUvXMap;
 
     private Callback callback;
 
@@ -57,7 +73,6 @@ public class VideoToFrames implements Runnable {
     // 设置输出位置，没啥用
     public void setSaveFrames(String dir, OutputImageFormat imageFormat) throws IOException {
         outputImageFormat = imageFormat;
-
     }
 
     public void set_surfcae(Surface player_surface) {
@@ -68,33 +83,42 @@ public class VideoToFrames implements Runnable {
 
     public void stopDecode() {
         stopDecode = true;
-        if (childThread != null) {
+        Thread t = childThread;
+        if (t != null) {
+            t.interrupt();
             try {
-                childThread.join(500);
+                t.join(200);
             } catch (InterruptedException e) {
-                e.printStackTrace();
+                Thread.currentThread().interrupt();
             }
+            childThread = null;
         }
     }
 
     public void reset(String videoFilePath) throws Throwable {
         stopDecode();
         stopDecode = false;
+        this.throwable = null;
         this.videoFd = null;
         this.videoPfd = null;
         this.videoFilePath = videoFilePath;
         childThread = null;
-        decode(videoFilePath);
+        if (videoFilePath != null && !videoFilePath.isEmpty()) {
+            decode(videoFilePath);
+        }
     }
 
-    public void reset(android.os.ParcelFileDescriptor pfd) throws Throwable {
+    public void reset(ParcelFileDescriptor pfd) throws Throwable {
         stopDecode();
         stopDecode = false;
+        this.throwable = null;
         this.videoFilePath = null;
         this.videoPfd = pfd;
-        this.videoFd = pfd.getFileDescriptor();
+        this.videoFd = (pfd != null) ? pfd.getFileDescriptor() : null;
         childThread = null;
-        decode(pfd);
+        if (pfd != null) {
+            decode(pfd);
+        }
     }
 
     public void decode(String videoFilePath) throws Throwable {
@@ -108,10 +132,10 @@ public class VideoToFrames implements Runnable {
         }
     }
 
-    private java.io.FileDescriptor videoFd;
-    private android.os.ParcelFileDescriptor videoPfd;
-
-    public void decode(android.os.ParcelFileDescriptor pfd) throws Throwable {
+    public void decode(ParcelFileDescriptor pfd) throws Throwable {
+        if (pfd == null) {
+            return;
+        }
         this.videoPfd = pfd;
         this.videoFd = pfd.getFileDescriptor();
         if (childThread == null) {
@@ -123,7 +147,7 @@ public class VideoToFrames implements Runnable {
         }
     }
 
-    public void decode(java.io.FileDescriptor fd) throws Throwable {
+    public void decode(FileDescriptor fd) throws Throwable {
         this.videoFd = fd;
         if (childThread == null) {
             childThread = new Thread(this, "decode");
@@ -135,11 +159,16 @@ public class VideoToFrames implements Runnable {
     }
 
     public void run() {
+        final ParcelFileDescriptor localPfd = this.videoPfd;
+        final FileDescriptor localFd = this.videoFd;
+        final String localPath = this.videoFilePath;
         try {
-            if (videoFd != null) {
-                videoDecode(videoFd);
+            if (localFd != null) {
+                videoDecode(localFd, localPfd);
+            } else if (localPath != null && !localPath.isEmpty()) {
+                videoDecode(localPath);
             } else {
-                videoDecode(videoFilePath);
+                LogUtil.log("【CS】【decoder】视频源为空，跳过解码");
             }
         } catch (Throwable t) {
             throwable = t;
@@ -147,7 +176,12 @@ public class VideoToFrames implements Runnable {
     }
 
     @SuppressLint("WrongConstant")
-    public void videoDecode(java.io.FileDescriptor fd) throws IOException {
+    public void videoDecode(FileDescriptor fd) throws IOException {
+        videoDecode(fd, this.videoPfd);
+    }
+
+    @SuppressLint("WrongConstant")
+    private void videoDecode(FileDescriptor fd, ParcelFileDescriptor pfdToClose) throws IOException {
         LogUtil.log("【CS】【decoder】开始解码(FD)");
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
@@ -162,8 +196,7 @@ public class VideoToFrames implements Runnable {
         } finally {
             try {
                 retriever.release();
-            } catch (IOException e) {
-                e.printStackTrace();
+            } catch (Exception ignored) {
             }
         }
         MediaExtractor extractor = null;
@@ -186,17 +219,19 @@ public class VideoToFrames implements Runnable {
                 LogUtil.log("【CS】【decoder】设置解码颜色格式为 " + decodeColorFormat);
             } else {
                 LogUtil.log("【CS】【decoder】无法设置解码颜色格式, 颜色格式类型 " + decodeColorFormat + " 不支持");
-                LogUtil.log("【CS】【decoder】unable to set decode color format, color format type " + decodeColorFormat
-                        + " not supported");
             }
-            // 解码第一帧
             decodeFramesToImage(decoder, extractor, mediaFormat);
-            decoder.stop();
+            try {
+                decoder.stop();
+            } catch (IllegalStateException ignored) {
+            }
             while (!stopDecode) {
                 extractor.seekTo(0, 0);
-                // 解码后续帧
                 decodeFramesToImage(decoder, extractor, mediaFormat);
-                decoder.stop();
+                try {
+                    decoder.stop();
+                } catch (IllegalStateException ignored) {
+                }
             }
         } catch (Exception e) {
             LogUtil.log("【CS】【decoder】【videoFD】" + e.toString());
@@ -207,25 +242,28 @@ public class VideoToFrames implements Runnable {
                 } catch (IllegalStateException ignored) {
                 }
                 decoder.release();
-                decoder = null;
             }
             if (extractor != null) {
                 extractor.release();
-                extractor = null;
             }
-            if (videoPfd != null) {
+            if (pfdToClose != null) {
                 try {
-                    videoPfd.close();
-                } catch (IOException e) {
-                    e.printStackTrace();
+                    pfdToClose.close();
+                } catch (IOException ignored) {
                 }
-                videoPfd = null;
+                if (videoPfd == pfdToClose) {
+                    videoPfd = null;
+                }
             }
         }
     }
 
     @SuppressLint("WrongConstant")
     public void videoDecode(String videoFilePath) throws IOException {
+        if (videoFilePath == null || videoFilePath.isEmpty()) {
+            LogUtil.log("【CS】【decoder】视频路径为空，跳过解码");
+            return;
+        }
         LogUtil.log("【CS】【decoder】开始解码(" + videoFilePath + ")");
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
@@ -240,14 +278,12 @@ public class VideoToFrames implements Runnable {
         } finally {
             try {
                 retriever.release();
-            } catch (IOException e) {
-                e.printStackTrace();
+            } catch (Exception ignored) {
             }
         }
         MediaExtractor extractor = null;
         MediaCodec decoder = null;
         try {
-            File videoFile = new File(videoFilePath);
             extractor = new MediaExtractor();
             extractor.setDataSource(videoFilePath);
             int trackIndex = selectTrack(extractor);
@@ -265,15 +301,19 @@ public class VideoToFrames implements Runnable {
                 LogUtil.log("【CS】【decoder】设置解码颜色格式为 " + decodeColorFormat);
             } else {
                 LogUtil.log("【CS】【decoder】无法设置解码颜色格式，颜色格式类型 " + decodeColorFormat + " 不支持");
-                LogUtil.log("【CS】【decoder】unable to set decode color format, color format type " + decodeColorFormat
-                        + " not supported");
             }
             decodeFramesToImage(decoder, extractor, mediaFormat);
-            decoder.stop();
+            try {
+                decoder.stop();
+            } catch (IllegalStateException ignored) {
+            }
             while (!stopDecode) {
                 extractor.seekTo(0, 0);
                 decodeFramesToImage(decoder, extractor, mediaFormat);
-                decoder.stop();
+                try {
+                    decoder.stop();
+                } catch (IllegalStateException ignored) {
+                }
             }
         } catch (Exception e) {
             LogUtil.log("【CS】【decoder】【videofile】" + e.toString());
@@ -284,11 +324,9 @@ public class VideoToFrames implements Runnable {
                 } catch (IllegalStateException ignored) {
                 }
                 decoder.release();
-                decoder = null;
             }
             if (extractor != null) {
                 extractor.release();
-                extractor = null;
             }
         }
     }
@@ -315,7 +353,6 @@ public class VideoToFrames implements Runnable {
         long startWhen = 0;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
 
-        // 计算初始旋转角度决定是否需要内存解码模式
         int manualOffset = 0;
         try {
             manualOffset = HookMain.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
@@ -324,7 +361,6 @@ public class VideoToFrames implements Runnable {
         int initialEffectiveRotation = (mVideoRotation + manualOffset + 360) % 360;
         boolean needSoftDecode = (initialEffectiveRotation != 0) || outputImageFormat != null;
 
-        // 如果需要旋转或需要填充 data_buffer，则不配置 Surface（走内存解码）
         Surface configSurface = needSoftDecode ? null : play_surf;
         decoder.configure(mediaFormat, configSurface, null, 0);
 
@@ -356,7 +392,7 @@ public class VideoToFrames implements Runnable {
                     sawOutputEOS = true;
                 }
                 boolean doRender = (info.size != 0);
-                if (doRender) {
+                if (doRender && !stopDecode) {
                     outputFrameCount++;
                     if (callback != null) {
                         callback.onDecodeFrame(outputFrameCount);
@@ -366,89 +402,100 @@ public class VideoToFrames implements Runnable {
                         is_first = true;
                     }
                     if (configSurface == null) {
-                        // 内存解码模式：获取帧数据，做旋转处理
                         Image image = decoder.getOutputImage(outputBufferId);
-
-                        // 动态重新计算旋转角度（配置可能被通知栏按钮实时更新）
-                        int currentManualOffset = 0;
-                        try {
-                            currentManualOffset = HookMain.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET,
-                                    0);
-                        } catch (Exception ignored) {
-                        }
-                        int effectiveRotation = (mVideoRotation + currentManualOffset + 360) % 360;
-
-                        boolean needSwapDimensions = (effectiveRotation == 90 || effectiveRotation == 270);
-                        int finalWidth = needSwapDimensions ? height : width;
-                        int finalHeight = needSwapDimensions ? width : height;
-
-                        byte[] rawData = getDataFromImage(image, COLOR_FormatNV21);
-                        byte[] processedData;
-
-                        // 1. Rotation
-                        if (effectiveRotation != 0) {
-                            processedData = rotateNV21(rawData, width, height, effectiveRotation);
-                        } else {
-                            processedData = rawData;
-                        }
-
-                        // 2. Scaling (if target size is set and mismatches)
-                        if (targetWidth > 0 && targetHeight > 0
-                                && (finalWidth != targetWidth || finalHeight != targetHeight)) {
-                            // LogUtil.log("【CS】Scaling frame from " + finalWidth + "x" + finalHeight + " to
-                            // " + targetWidth + "x" + targetHeight);
-                            processedData = cropAndScaleNV21(processedData, finalWidth, finalHeight, targetWidth,
-                                    targetHeight);
-                            finalWidth = targetWidth;
-                            finalHeight = targetHeight;
-                        }
-
-                        if (mQueue != null) {
+                        if (image != null) {
                             try {
-                                mQueue.put(processedData);
-                            } catch (InterruptedException e) {
-                                LogUtil.log("【CS】" + e.toString());
-                                BytePool.release(processedData);
+                                int currentManualOffset = 0;
+                                try {
+                                    currentManualOffset = HookMain.getConfig()
+                                            .getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
+                                } catch (Exception ignored) {
+                                }
+                                int effectiveRotation = (mVideoRotation + currentManualOffset + 360) % 360;
+
+                                boolean needSwapDimensions = (effectiveRotation == 90 || effectiveRotation == 270);
+                                int finalWidth = needSwapDimensions ? height : width;
+                                int finalHeight = needSwapDimensions ? width : height;
+
+                                byte[] rawData = getDataFromImage(image, COLOR_FormatNV21);
+                                byte[] processedData = rawData;
+
+                                // 1. Rotation（及时把中间缓冲归还 BytePool）
+                                if (effectiveRotation != 0) {
+                                    byte[] rotated = rotateNV21(processedData, width, height, effectiveRotation);
+                                    if (rotated != processedData) {
+                                        BytePool.release(processedData);
+                                        processedData = rotated;
+                                    }
+                                }
+
+                                // 2. Scaling（及时把上一步缓冲归还 BytePool）
+                                if (targetWidth > 0 && targetHeight > 0
+                                        && (finalWidth != targetWidth || finalHeight != targetHeight)) {
+                                    byte[] scaled = cropAndScaleNV21(processedData, finalWidth, finalHeight,
+                                            targetWidth, targetHeight);
+                                    if (scaled != processedData) {
+                                        BytePool.release(processedData);
+                                        processedData = scaled;
+                                    }
+                                    finalWidth = targetWidth;
+                                    finalHeight = targetHeight;
+                                }
+
+                                boolean retained = false;
+                                if (mQueue != null) {
+                                    try {
+                                        mQueue.put(processedData);
+                                        retained = true;
+                                    } catch (InterruptedException e) {
+                                        if (!stopDecode) {
+                                            LogUtil.log("【CS】" + e.toString());
+                                        }
+                                    }
+                                }
+                                if (outputImageFormat != null) {
+                                    byte[] old = HookMain.data_buffer;
+                                    HookMain.data_buffer = processedData;
+                                    retained = true;
+                                    Camera1Handler.notifyPreviewFrameBufferReady();
+                                    if (targetWidth == 0 || targetHeight == 0) {
+                                        HookMain.mwidth = finalWidth;
+                                        HookMain.mhight = finalHeight;
+                                    }
+                                    if (old != null && old.length > 1 && old != processedData) {
+                                        BytePool.release(old);
+                                    }
+                                }
+
+                                if (play_surf != null) {
+                                    try {
+                                        renderNV21ToSurface(processedData, finalWidth, finalHeight, play_surf);
+                                    } catch (Exception e) {
+                                        LogUtil.log("【CS】渲染到Surface失败: " + e.toString());
+                                    }
+                                }
+
+                                if (!retained) {
+                                    BytePool.release(processedData);
+                                }
+                            } finally {
+                                image.close();
                             }
                         }
-                        if (outputImageFormat != null) {
-                            byte[] old = HookMain.data_buffer;
-                            HookMain.data_buffer = processedData;
-                            Camera1Handler.notifyPreviewFrameBufferReady();
-                            // Do NOT overwrite mwidth/mhight if we are respecting target size
-                            // If target size was set, these should match HookMain's expectations already
-                            if (targetWidth == 0 || targetHeight == 0) {
-                                HookMain.mwidth = finalWidth;
-                                HookMain.mhight = finalHeight;
-                            }
-
-                            if (old != null && old.length > 1 && old != processedData) {
-                                BytePool.release(old);
-                            }
-                        }
-
-                        // 如果有 play_surf（Camera2 reader Surface），将旋转后的帧渲染上去
-                        if (play_surf != null) {
-                            try {
-                                renderNV21ToSurface(processedData, finalWidth, finalHeight, play_surf);
-                            } catch (Exception e) {
-                                LogUtil.log("【CS】渲染到Surface失败: " + e.toString());
-                            }
-                        }
-
-                        image.close();
                     }
                     long sleepTime = info.presentationTimeUs / 1000 - (System.currentTimeMillis() - startWhen);
-                    if (sleepTime > 0) {
+                    if (sleepTime > 0 && !stopDecode) {
                         try {
                             Thread.sleep(sleepTime);
                         } catch (InterruptedException e) {
-                            LogUtil.log("【CS】" + e.toString());
-                            LogUtil.log("【CS】线程延迟出错");
+                            if (!stopDecode) {
+                                LogUtil.log("【CS】" + e.toString());
+                                LogUtil.log("【CS】线程延迟出错");
+                            }
                         }
                     }
-                    decoder.releaseOutputBuffer(outputBufferId, configSurface != null);
                 }
+                decoder.releaseOutputBuffer(outputBufferId, doRender && !stopDecode && configSurface != null);
             }
         }
         if (callback != null) {
@@ -456,15 +503,17 @@ public class VideoToFrames implements Runnable {
         }
     }
 
-    private int targetWidth = 0;
-    private int targetHeight = 0;
-
     public void setTargetSize(int w, int h) {
         this.targetWidth = w;
         this.targetHeight = h;
     }
 
-    private byte[] cropAndScaleNV21(byte[] src, int srcW, int srcH, int dstW, int dstH) {
+    private void ensureScaleTables(int srcW, int srcH, int dstW, int dstH) {
+        if (cachedSrcW == srcW && cachedSrcH == srcH
+                && cachedDstW == dstW && cachedDstH == dstH
+                && cachedXMap != null && cachedUvXMap != null) {
+            return;
+        }
         float srcAspect = (float) srcW / srcH;
         float dstAspect = (float) dstW / dstH;
 
@@ -474,65 +523,85 @@ public class VideoToFrames implements Runnable {
         int cropY = 0;
 
         if (srcAspect > dstAspect) {
-            // Source is wider than target -> Crop horizontal
-            cropW = (int) (srcH * dstAspect);
-            cropW = cropW & ~1; // Ensure even
-            cropX = (srcW - cropW) / 2;
-            cropX = cropX & ~1; // Ensure even
+            cropW = ((int) (srcH * dstAspect)) & ~1;
+            cropX = ((srcW - cropW) / 2) & ~1;
         } else if (srcAspect < dstAspect) {
-            // Source is taller than target -> Crop vertical
-            cropH = (int) (srcW / dstAspect);
-            cropH = cropH & ~1; // Ensure even
-            cropY = (srcH - cropH) / 2;
-            cropY = cropY & ~1; // Ensure even
+            cropH = ((int) (srcW / dstAspect)) & ~1;
+            cropY = ((srcH - cropH) / 2) & ~1;
         }
-
-        byte[] dst = new byte[dstW * dstH * 3 / 2];
+        if (cropW < 2) cropW = Math.min(2, srcW);
+        if (cropH < 2) cropH = Math.min(2, srcH);
 
         int scaleX_fp = (cropW << 16) / dstW;
         int scaleY_fp = (cropH << 16) / dstH;
 
-        // Scale Y using Bilinear Interpolation
+        int[] xMap = new int[dstW];
+        int maxX = srcW - 1;
+        for (int x = 0; x < dstW; x++) {
+            int sx = cropX + ((x * scaleX_fp) >> 16);
+            xMap[x] = sx > maxX ? maxX : sx;
+        }
+
+        int dstHalfW = dstW >> 1;
+        int maxUvX = Math.max(0, (srcW >> 1) - 1);
+        int cropHalfX = cropX >> 1;
+        int[] uvXMap = new int[dstHalfW];
+        for (int x = 0; x < dstHalfW; x++) {
+            int sx = cropHalfX + ((x * scaleX_fp) >> 16);
+            if (sx > maxUvX) sx = maxUvX;
+            uvXMap[x] = sx << 1;
+        }
+
+        cachedSrcW = srcW;
+        cachedSrcH = srcH;
+        cachedDstW = dstW;
+        cachedDstH = dstH;
+        cachedCropX = cropX;
+        cachedCropY = cropY;
+        cachedScaleY_fp = scaleY_fp;
+        cachedXMap = xMap;
+        cachedUvXMap = uvXMap;
+    }
+
+    private byte[] cropAndScaleNV21(byte[] src, int srcW, int srcH, int dstW, int dstH) {
+        ensureScaleTables(srcW, srcH, dstW, dstH);
+
+        byte[] dst = BytePool.acquire(dstW * dstH * 3 / 2);
+        int[] xMap = cachedXMap;
+        int[] uvXMap = cachedUvXMap;
+        int cropY = cachedCropY;
+        int scaleY_fp = cachedScaleY_fp;
+
+        // Y 平面：纯整数定点数采样
+        int maxY = srcH - 1;
         for (int y = 0; y < dstH; y++) {
-            float sy = cropY + y * (float) cropH / dstH;
-            int y0 = (int) sy;
-            int y1 = Math.min(y0 + 1, cropY + cropH - 1);
-            float dy = sy - y0;
-            float dy1 = 1.0f - dy;
-
+            int sy = cropY + ((y * scaleY_fp) >> 16);
+            if (sy > maxY) sy = maxY;
+            int srcRowOffset = sy * srcW;
             int dstRowOffset = y * dstW;
-            int srcRowOffset0 = y0 * srcW;
-            int srcRowOffset1 = y1 * srcW;
-
             for (int x = 0; x < dstW; x++) {
-                float sx = cropX + x * (float) cropW / dstW;
-                int x0 = (int) sx;
-                int x1 = Math.min(x0 + 1, cropX + cropW - 1);
-                float dx = sx - x0;
-                float dx1 = 1.0f - dx;
-
-                int p00 = src[srcRowOffset0 + x0] & 0xFF;
-                int p01 = src[srcRowOffset0 + x1] & 0xFF;
-                int p10 = src[srcRowOffset1 + x0] & 0xFF;
-                int p11 = src[srcRowOffset1 + x1] & 0xFF;
-
-                float val = (p00 * dx1 + p01 * dx) * dy1 + (p10 * dx1 + p11 * dx) * dy;
-                dst[dstRowOffset + x] = (byte) (int) val;
+                dst[dstRowOffset + x] = src[srcRowOffset + xMap[x]];
             }
         }
 
-        // Scale UV using Nearest Neighbor (sufficient for chroma and faster)
+        // UV 平面
         int srcUVStart = srcW * srcH;
         int dstUVStart = dstW * dstH;
-        for (int y = 0; y < dstH / 2; y++) {
-            int sy = (cropY / 2) + ((y * scaleY_fp) >> 16);
+        int dstHalfW = dstW >> 1;
+        int dstHalfH = dstH >> 1;
+        int cropHalfY = cropY >> 1;
+        int maxUvY = Math.max(0, (srcH >> 1) - 1);
+
+        for (int y = 0; y < dstHalfH; y++) {
+            int sy = cropHalfY + ((y * scaleY_fp) >> 16);
+            if (sy > maxUvY) sy = maxUvY;
             int srcRowOffset = srcUVStart + sy * srcW;
             int dstRowOffset = dstUVStart + y * dstW;
-            for (int x = 0; x < dstW / 2; x++) {
-                int sx = (cropX / 2) + ((x * scaleX_fp) >> 16);
-                int srcColOffset = sx * 2;
-                dst[dstRowOffset + x * 2] = src[srcRowOffset + srcColOffset];
-                dst[dstRowOffset + x * 2 + 1] = src[srcRowOffset + srcColOffset + 1];
+            for (int x = 0; x < dstHalfW; x++) {
+                int srcColOffset = uvXMap[x];
+                int dstColOffset = x << 1;
+                dst[dstRowOffset + dstColOffset] = src[srcRowOffset + srcColOffset];
+                dst[dstRowOffset + dstColOffset + 1] = src[srcRowOffset + srcColOffset + 1];
             }
         }
         return dst;
@@ -553,7 +622,6 @@ public class VideoToFrames implements Runnable {
         if (bitmap != null) {
             android.graphics.Canvas canvas = surface.lockCanvas(null);
             if (canvas != null) {
-                // 缩放 bitmap 以填充 canvas
                 android.graphics.Rect destRect = new android.graphics.Rect(0, 0, canvas.getWidth(), canvas.getHeight());
                 canvas.drawBitmap(bitmap, null, destRect, null);
                 surface.unlockCanvasAndPost(canvas);
@@ -563,24 +631,32 @@ public class VideoToFrames implements Runnable {
     }
 
     private byte[] rotateNV21(byte[] input, int width, int height, int rotation) {
-        byte[] output = new byte[input.length];
         int frameSize = width * height;
-        boolean swap = (rotation == 90 || rotation == 270);
+        int totalLen = frameSize + (frameSize >> 1);
+        if (input == null || input.length < totalLen) {
+            return input;
+        }
+        if (rotation != 90 && rotation != 180 && rotation != 270) {
+            return input;
+        }
+
+        byte[] output = BytePool.acquire(totalLen);
+        int evenWidth = width & ~1;
+        int halfHeight = height >> 1;
 
         // 90 degrees CW
         if (rotation == 90) {
             int k = 0;
-            // Rotate Y
             for (int x = 0; x < width; x++) {
                 for (int y = height - 1; y >= 0; y--) {
                     output[k++] = input[y * width + x];
                 }
             }
-            // Rotate UV
-            for (int x = 0; x < width; x += 2) {
-                for (int y = height / 2 - 1; y >= 0; y--) {
-                    output[k++] = input[frameSize + y * width + x];
-                    output[k++] = input[frameSize + y * width + x + 1];
+            for (int x = 0; x < evenWidth; x += 2) {
+                for (int y = halfHeight - 1; y >= 0; y--) {
+                    int idx = frameSize + y * width + x;
+                    output[k++] = input[idx];
+                    output[k++] = input[idx + 1];
                 }
             }
             return output;
@@ -589,38 +665,31 @@ public class VideoToFrames implements Runnable {
         // 180 degrees
         if (rotation == 180) {
             int k = 0;
-            // Rotate Y
             for (int i = frameSize - 1; i >= 0; i--) {
                 output[k++] = input[i];
             }
-            // Rotate UV
-            for (int i = input.length - 2; i >= frameSize; i -= 2) {
-                output[k++] = input[i]; // V
-                output[k++] = input[i + 1]; // U
+            for (int i = totalLen - 2; i >= frameSize; i -= 2) {
+                output[k++] = input[i];
+                output[k++] = input[i + 1];
             }
             return output;
         }
 
         // 270 degrees CW (or 90 CCW)
-        if (rotation == 270) {
-            int k = 0;
-            // Rotate Y
-            for (int x = width - 1; x >= 0; x--) {
-                for (int y = 0; y < height; y++) {
-                    output[k++] = input[y * width + x];
-                }
+        int k = 0;
+        for (int x = width - 1; x >= 0; x--) {
+            for (int y = 0; y < height; y++) {
+                output[k++] = input[y * width + x];
             }
-            // Rotate UV
-            for (int x = width - 2; x >= 0; x -= 2) {
-                for (int y = 0; y < height / 2; y++) {
-                    output[k++] = input[frameSize + y * width + x];
-                    output[k++] = input[frameSize + y * width + x + 1];
-                }
-            }
-            return output;
         }
-
-        return input;
+        for (int x = evenWidth - 2; x >= 0; x -= 2) {
+            for (int y = 0; y < halfHeight; y++) {
+                int idx = frameSize + y * width + x;
+                output[k++] = input[idx];
+                output[k++] = input[idx + 1];
+            }
+        }
+        return output;
     }
 
     private static int selectTrack(MediaExtractor extractor) {
@@ -628,7 +697,7 @@ public class VideoToFrames implements Runnable {
         for (int i = 0; i < numTracks; i++) {
             MediaFormat format = extractor.getTrackFormat(i);
             String mime = format.getString(MediaFormat.KEY_MIME);
-            if (mime.startsWith("video/")) {
+            if (mime != null && mime.startsWith("video/")) {
                 return i;
             }
         }
@@ -648,7 +717,7 @@ public class VideoToFrames implements Runnable {
 
     private static byte[] getDataFromImage(Image image, int colorFormat) {
         if (colorFormat != COLOR_FormatI420 && colorFormat != COLOR_FormatNV21) {
-            throw new IllegalArgumentException("only support COLOR_FormatI420 " + "and COLOR_FormatNV21");
+            throw new IllegalArgumentException("only support COLOR_FormatI420 and COLOR_FormatNV21");
         }
         if (!isImageFormatSupported(image)) {
             throw new RuntimeException("can't convert Image to byte array, format " + image.getFormat());
@@ -715,7 +784,6 @@ public class VideoToFrames implements Runnable {
         }
         return data;
     }
-
 }
 
 enum OutputImageFormat {

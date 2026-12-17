@@ -3,32 +3,34 @@ package io.github.zensu357.camswap;
 import android.graphics.SurfaceTexture;
 import android.hardware.Camera;
 import android.media.MediaPlayer;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 
-import java.util.Collections;
 import java.io.File;
-import java.io.IOException;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.zensu357.camswap.api101.Api101Runtime;
-
 import io.github.zensu357.camswap.utils.HookUtils;
-import io.github.zensu357.camswap.utils.VideoManager;
 import io.github.zensu357.camswap.utils.LogUtil;
+import io.github.zensu357.camswap.utils.VideoManager;
 
 public class Camera1Handler implements ICameraHandler {
     private static final Set<String> hookedPreviewCallbackClasses = Collections
             .newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private static final Object previewFrameLock = new Object();
     private static final long PREVIEW_FRAME_WAIT_MS = 100L;
+    private static final long MAIN_THREAD_FIRST_FRAME_WAIT_MS = 25L;
     private static volatile boolean previewRunning;
     private static volatile boolean originalPreview;
+    private static volatile boolean frameDecoderReady;
+    private static Camera lastToastCamera;
     private static Camera1Handler activeHandler;
 
     @Override
@@ -47,6 +49,38 @@ public class Camera1Handler implements ICameraHandler {
         hookStopPreview(classLoader);
         hookRelease(classLoader);
         hookTakePicture(classLoader);
+    }
+
+    private static boolean isActiveCamera(Camera target) {
+        if (target == null) {
+            return false;
+        }
+        return target == HookMain.start_preview_camera
+                || target == HookMain.origin_preview_camera
+                || target == HookMain.mcamera1
+                || target == HookMain.camera_onPreviewFrame;
+    }
+
+    private static boolean isFinalizerThread() {
+        String name = Thread.currentThread().getName();
+        return name != null && name.contains("Finalizer");
+    }
+
+    private static void stopFrameDecoderSafely() {
+        frameDecoderReady = false;
+        if (HookMain.hw_decode_obj != null) {
+            try {
+                HookMain.hw_decode_obj.stopDecode();
+            } catch (Throwable ignored) {
+            }
+        }
+        byte[] old = HookMain.data_buffer;
+        HookMain.data_buffer = null;
+        if (old != null && old.length > 1) {
+            BytePool.release(old);
+        }
+        // 重置绑定记录，确保同一 Camera 重启预览或从原始相机切回虚拟相机时能重新拉起解码器
+        HookMain.camera_onPreviewFrame = null;
     }
 
     private void hookSetPreviewTexture(ClassLoader classLoader, String packageName) {
@@ -80,6 +114,9 @@ public class Camera1Handler implements ICameraHandler {
 
                     if (HookMain.origin_preview_camera != null
                             && HookMain.origin_preview_camera.equals(chain.getThisObject())) {
+                        if (HookMain.fake_SurfaceTexture == null) {
+                            HookMain.fake_SurfaceTexture = new SurfaceTexture(10);
+                        }
                         args[0] = HookMain.fake_SurfaceTexture;
                         LogUtil.log("【CS】发现重复" + HookMain.origin_preview_camera.toString());
                         return chain.proceed(args);
@@ -124,6 +161,9 @@ public class Camera1Handler implements ICameraHandler {
                     if (original != originalPreview) {
                         if (previewRunning) invokeCameraOrigin(HookMain.start_preview_camera, "stopPreview", new Class<?>[0]);
                         HookMain.playerManager.releaseCamera1Resources();
+                        if (original) {
+                            stopFrameDecoderSafely();
+                        }
                         if (bindPreviewOutput(HookMain.start_preview_camera, original)) originalPreview = original;
                     }
 
@@ -176,7 +216,9 @@ public class Camera1Handler implements ICameraHandler {
             invokeCameraOrigin(camera, "stopPreview", new Class<?>[0]);
             HookMain.playerManager.releaseCamera1Resources();
             if (bindPreviewOutput(camera, original)) originalPreview = original;
-            if (!originalPreview) {
+            if (originalPreview) {
+                stopFrameDecoderSafely();
+            } else {
                 if (HookMain.ori_holder != null) activeHandler.prepareHolderPreviewPlayer();
                 else if (HookMain.mSurfacetexture != null) activeHandler.prepareTexturePreviewPlayer();
             }
@@ -287,13 +329,13 @@ public class Camera1Handler implements ICameraHandler {
     }
 
     private void prepareHolderPreviewPlayer() {
-        if (HookMain.playerManager.mplayer1 == null) {
-            HookMain.playerManager.mplayer1 = new MediaPlayer();
-        } else {
+        if (HookMain.playerManager.mplayer1 != null) {
+            HookMain.playerManager.closeCamera1Pfd(HookMain.playerManager.mplayer1);
             HookMain.playerManager.mplayer1.release();
             HookMain.playerManager.mplayer1 = null;
-            HookMain.playerManager.mplayer1 = new MediaPlayer();
         }
+        HookMain.playerManager.mplayer1 = new MediaPlayer();
+
         if (HookMain.ori_holder == null || !HookMain.ori_holder.getSurface().isValid()) {
             return;
         }
@@ -315,15 +357,15 @@ public class Camera1Handler implements ICameraHandler {
             HookMain.is_someone_playing = true;
         }
         HookMain.playerManager.mplayer1.setLooping(true);
-        HookMain.playerManager.mplayer1.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-            @Override
-            public void onPrepared(MediaPlayer mp) {
-                HookMain.playerManager.mplayer1.start();
+        HookMain.playerManager.mplayer1.setOnPreparedListener(mp -> {
+            try {
+                mp.start();
+            } catch (IllegalStateException ignored) {
             }
         });
 
         try {
-            android.os.ParcelFileDescriptor pfd = HookMain.getVideoPFD();
+            ParcelFileDescriptor pfd = HookMain.getVideoPFD();
             if (pfd != null) {
                 HookMain.playerManager.bindCamera1Pfd(HookMain.playerManager.mplayer1, pfd);
                 HookMain.playerManager.mplayer1.setDataSource(pfd.getFileDescriptor());
@@ -345,12 +387,12 @@ public class Camera1Handler implements ICameraHandler {
             HookMain.mSurface = new Surface(HookMain.mSurfacetexture);
         }
 
-        if (HookMain.playerManager.mMediaPlayer == null) {
-            HookMain.playerManager.mMediaPlayer = new MediaPlayer();
-        } else {
+        if (HookMain.playerManager.mMediaPlayer != null) {
+            HookMain.playerManager.closeCamera1Pfd(HookMain.playerManager.mMediaPlayer);
             HookMain.playerManager.mMediaPlayer.release();
-            HookMain.playerManager.mMediaPlayer = new MediaPlayer();
+            HookMain.playerManager.mMediaPlayer = null;
         }
+        HookMain.playerManager.mMediaPlayer = new MediaPlayer();
 
         GLVideoRenderer.releaseSafely(HookMain.playerManager.c1_renderer_texture);
         GLVideoRenderer renderer = GLVideoRenderer.createSafely(HookMain.mSurface, "c1_texture");
@@ -371,10 +413,10 @@ public class Camera1Handler implements ICameraHandler {
             HookMain.is_someone_playing = true;
         }
         HookMain.playerManager.mMediaPlayer.setLooping(true);
-        HookMain.playerManager.mMediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-            @Override
-            public void onPrepared(MediaPlayer mp) {
-                HookMain.playerManager.mMediaPlayer.start();
+        HookMain.playerManager.mMediaPlayer.setOnPreparedListener(mp -> {
+            try {
+                mp.start();
+            } catch (IllegalStateException ignored) {
             }
         });
 
@@ -385,7 +427,7 @@ public class Camera1Handler implements ICameraHandler {
         });
 
         try {
-            android.os.ParcelFileDescriptor pfd = HookMain.getVideoPFD();
+            ParcelFileDescriptor pfd = HookMain.getVideoPFD();
             String path = VideoManager.getCurrentVideoPath();
             if (pfd != null) {
                 HookMain.playerManager.bindCamera1Pfd(HookMain.playerManager.mMediaPlayer, pfd);
@@ -501,20 +543,30 @@ public class Camera1Handler implements ICameraHandler {
             }
             return null;
         }
+
+        android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
+        ParcelFileDescriptor pfd = null;
         try {
-            long currentPosMs = 0;
+            long currentPosUs = 0;
             if (HookMain.playerManager.mplayer1 != null && HookMain.playerManager.mplayer1.isPlaying()) {
-                currentPosMs = HookMain.playerManager.mplayer1.getCurrentPosition() * 1000L;
+                currentPosUs = HookMain.playerManager.mplayer1.getCurrentPosition() * 1000L;
             } else if (HookMain.playerManager.mMediaPlayer != null && HookMain.playerManager.mMediaPlayer.isPlaying()) {
-                currentPosMs = HookMain.playerManager.mMediaPlayer.getCurrentPosition() * 1000L;
+                currentPosUs = HookMain.playerManager.mMediaPlayer.getCurrentPosition() * 1000L;
             }
 
-            android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
-            String videoPath = VideoManager.getCurrentVideoPath();
-            retriever.setDataSource(videoPath);
-            android.graphics.Bitmap frame = retriever.getFrameAtTime(currentPosMs,
+            pfd = HookMain.getVideoPFD();
+            if (pfd != null) {
+                retriever.setDataSource(pfd.getFileDescriptor());
+            } else {
+                String videoPath = VideoManager.getCurrentVideoPath();
+                if (videoPath == null || videoPath.isEmpty()) {
+                    return null;
+                }
+                retriever.setDataSource(videoPath);
+            }
+
+            android.graphics.Bitmap frame = retriever.getFrameAtTime(currentPosUs,
                     android.media.MediaMetadataRetriever.OPTION_CLOSEST);
-            retriever.release();
 
             if (frame != null) {
                 if (frame.getWidth() != HookMain.mwidth || frame.getHeight() != HookMain.mhight) {
@@ -533,6 +585,17 @@ public class Camera1Handler implements ICameraHandler {
             }
         } catch (Exception e) {
             LogUtil.log("【CS】Camera1 从视频截帧失败: " + e);
+        } finally {
+            try {
+                retriever.release();
+            } catch (Exception ignored) {
+            }
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
         return null;
     }
@@ -592,14 +655,8 @@ public class Camera1Handler implements ICameraHandler {
 
     private void hookAddCallbackBuffer(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "addCallbackBuffer", new Class<?>[] { byte[].class }, chain -> {
-            Object[] args = toArgs(chain.getArgs());
-            if (SwitchablePreview.useOriginalCamera() || originalPreview) {
-                return chain.proceed(args);
-            }
-            if (args[0] != null) {
-                args[0] = new byte[((byte[]) args[0]).length];
-            }
-            return chain.proceed(args);
+            // 直接复用宿主缓冲池，避免高分辨率下每帧 new 4MB+ 大数组触发频繁 GC 卡顿
+            return chain.proceed(toArgs(chain.getArgs()));
         });
     }
 
@@ -626,22 +683,36 @@ public class Camera1Handler implements ICameraHandler {
 
     private void hookStopPreview(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "stopPreview", new Class<?>[0], chain -> {
-            previewRunning = false;
-            LogUtil.log("【CS】Camera1 stopPreview，释放播放器资源");
-            HookMain.playerManager.releaseCamera1Resources();
+            Camera target = (Camera) chain.getThisObject();
+            if (!isFinalizerThread() && isActiveCamera(target)) {
+                previewRunning = false;
+                LogUtil.log("【CS】Camera1 stopPreview，释放播放器资源");
+                HookMain.playerManager.releaseCamera1Resources();
+                stopFrameDecoderSafely();
+            } else {
+                LogUtil.log("【CS】忽略非活跃 Camera1 的 stopPreview: " + target);
+            }
             return chain.proceed(toArgs(chain.getArgs()));
         });
     }
 
     private void hookRelease(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "release", new Class<?>[0], chain -> {
-            previewRunning = false;
-            originalPreview = false;
-            LogUtil.log("【CS】Camera1 release，释放播放器资源");
-            HookMain.playerManager.releaseCamera1Resources();
-            HookMain.origin_preview_camera = null;
-            HookMain.start_preview_camera = null;
-            HookMain.camera_onPreviewFrame = null;
+            Camera target = (Camera) chain.getThisObject();
+            if (!isFinalizerThread() && isActiveCamera(target)) {
+                previewRunning = false;
+                originalPreview = false;
+                LogUtil.log("【CS】Camera1 release，释放播放器资源");
+                HookMain.playerManager.releaseCamera1Resources();
+                stopFrameDecoderSafely();
+                if (HookMain.origin_preview_camera == target) HookMain.origin_preview_camera = null;
+                if (HookMain.start_preview_camera == target) HookMain.start_preview_camera = null;
+                if (HookMain.mcamera1 == target) HookMain.mcamera1 = null;
+                if (HookMain.camera_onPreviewFrame == target) HookMain.camera_onPreviewFrame = null;
+                if (lastToastCamera == target) lastToastCamera = null;
+            } else {
+                LogUtil.log("【CS】忽略 GC/旧实例 Camera1 release，保护当前活跃会话: " + target);
+            }
             return chain.proceed(toArgs(chain.getArgs()));
         });
     }
@@ -679,17 +750,22 @@ public class Camera1Handler implements ICameraHandler {
             method.setAccessible(true);
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 Object[] args = toArgs(chain.getArgs());
+                if (args.length < 2 || args[0] == null || args[1] == null) {
+                    return chain.proceed(args);
+                }
                 if (SwitchablePreview.useOriginalCamera()
                         || HookGuards.shouldBypass(null, HookGuards.getCurrentVideoFile())) {
                     return chain.proceed(args);
                 }
                 try {
                     Camera localcam = (Camera) args[1];
+                    byte[] targetBuffer = (byte[]) args[0];
                     if (localcam.equals(HookMain.camera_onPreviewFrame)) {
-                        awaitPreviewFrameBuffer();
-                        if (HookMain.data_buffer != null) {
-                            System.arraycopy(HookMain.data_buffer, 0, args[0], 0,
-                                    Math.min(HookMain.data_buffer.length, ((byte[]) args[0]).length));
+                        awaitPreviewFrameBuffer(false);
+                        byte[] frameData = HookMain.data_buffer;
+                        if (frameData != null) {
+                            System.arraycopy(frameData, 0, targetBuffer, 0,
+                                    Math.min(frameData.length, targetBuffer.length));
                         }
                     } else {
                         HookMain.camera_onPreviewFrame = localcam;
@@ -702,7 +778,9 @@ public class Camera1Handler implements ICameraHandler {
                                 + " 帧率：" + frameRate);
                         HookMain.need_to_show_toast = !VideoManager.getConfig()
                                 .getBoolean(ConfigManager.KEY_DISABLE_TOAST, false);
-                        if (HookMain.toast_content != null && HookMain.need_to_show_toast) {
+                        if (HookMain.toast_content != null && HookMain.need_to_show_toast
+                                && lastToastCamera != localcam) {
+                            lastToastCamera = localcam;
                             try {
                                 HookMain.showToast("宽: " + HookMain.mwidth + "px  高: " + HookMain.mhight + "px");
                             } catch (Exception ee) {
@@ -715,15 +793,29 @@ public class Camera1Handler implements ICameraHandler {
                             }
                             HookMain.hw_decode_obj.setTargetSize(HookMain.mwidth, HookMain.mhight);
                             HookMain.hw_decode_obj.setSaveFrames("", OutputImageFormat.NV21);
+                            frameDecoderReady = false;
                             try {
-                                HookMain.hw_decode_obj.reset(VideoManager.getCurrentVideoPath());
+                                ParcelFileDescriptor pfd = HookMain.getVideoPFD();
+                                if (pfd != null) {
+                                    HookMain.hw_decode_obj.reset(pfd);
+                                    frameDecoderReady = true;
+                                } else {
+                                    String videoPath = VideoManager.getCurrentVideoPath();
+                                    if (videoPath != null && !videoPath.isEmpty()) {
+                                        HookMain.hw_decode_obj.reset(videoPath);
+                                        frameDecoderReady = true;
+                                    } else {
+                                        LogUtil.log("【CS】帧预览回调无可用视频源（PFD/路径均为空），跳过解码");
+                                    }
+                                }
                             } catch (Throwable t) {
-                                LogUtil.log("【CS】" + t);
+                                LogUtil.log("【CS】帧解码器启动异常: " + t);
                             }
-                            awaitPreviewFrameBuffer();
-                            if (HookMain.data_buffer != null) {
-                                System.arraycopy(HookMain.data_buffer, 0, args[0], 0,
-                                        Math.min(HookMain.data_buffer.length, ((byte[]) args[0]).length));
+                            awaitPreviewFrameBuffer(true);
+                            byte[] frameData = HookMain.data_buffer;
+                            if (frameData != null) {
+                                System.arraycopy(frameData, 0, targetBuffer, 0,
+                                        Math.min(frameData.length, targetBuffer.length));
                             }
                         }
                     }
@@ -737,16 +829,21 @@ public class Camera1Handler implements ICameraHandler {
         }
     }
 
-    private static void awaitPreviewFrameBuffer() {
-        if (HookMain.data_buffer != null) {
+    private static void awaitPreviewFrameBuffer(boolean isFirstFrame) {
+        if (HookMain.data_buffer != null || !frameDecoderReady) {
             return;
         }
+        boolean isMainThread = Looper.myLooper() == Looper.getMainLooper();
+        if (isMainThread && !isFirstFrame) {
+            return;
+        }
+        long waitMs = isMainThread ? MAIN_THREAD_FIRST_FRAME_WAIT_MS : PREVIEW_FRAME_WAIT_MS;
         synchronized (previewFrameLock) {
             if (HookMain.data_buffer != null) {
                 return;
             }
             try {
-                previewFrameLock.wait(PREVIEW_FRAME_WAIT_MS);
+                previewFrameLock.wait(waitMs);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
